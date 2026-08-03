@@ -13,8 +13,13 @@ Everything is kinematic playback.
 ``--show`` picks what is drawn: ``robot`` (hands + GT triads only, no object),
 ``map`` (object + contact heatmap), ``both`` (default).
 
+``--wrist_axes`` draws the GT wrist triads as thick axes instead of the default
+1-pixel lines, with the same knobs as ``visualize_human.py``.
+
 Run (objdex env, after training):
     python tasks/visualize_wrist_retarget.py --run retarget_all --object microwave --traj 04_01
+    python tasks/visualize_wrist_retarget.py --run retarget_all --object microwave --traj 04_01 \
+        --wrist_axes --axis_width 0.005 --axis_lines 24 --axis_len 0.1
 """
 from __future__ import annotations
 
@@ -79,9 +84,28 @@ def parse_options() -> argparse.Namespace:
     )
     parser.add_argument("--hide-gt", action="store_true", help="hide GT wrist triads")
     parser.add_argument("--hide-heatmap", action="store_true")
+    parser.add_argument(
+        "--wrist_axes", action="store_true",
+        help="draw the GT wrist triads thick (default is a 1px line per axis)",
+    )
+    parser.add_argument(
+        "--axis_len", type=float, default=None,
+        help="triad axis length in metres (default: $VIS_GIZMO_SIZE, else 0.08)",
+    )
+    parser.add_argument(
+        "--axis_width", type=float, default=0.0025,
+        help="triad axis radius in metres; only used with --wrist_axes, since Isaac Gym "
+             "lines are 1px and thickness is faked with a bundle of parallel lines",
+    )
+    parser.add_argument(
+        "--axis_lines", type=int, default=12,
+        help="parallel lines per axis ring; only used with --wrist_axes",
+    )
     options = parser.parse_args()
     if not 0 <= options.start_frame < T:
         parser.error(f"--start-frame must be in [0, {T - 1}]")
+    if options.wrist_axes and options.hide_gt:
+        parser.error("--wrist_axes and --hide-gt both act on the GT triads; pick one")
     return options
 
 
@@ -218,11 +242,47 @@ def camera_line(prefix: str, cam_pos, cam_quat, center) -> str:
     )
 
 
-def add_axes(gym, viewer, env, matrix: np.ndarray, size: float) -> None:
-    starts = np.repeat(matrix[None, :3, 3], 3, axis=0)
-    ends = starts + matrix[:3, :3].T * size
-    vertices = np.stack([starts, ends], axis=1).astype(np.float32)
-    gym.add_lines(viewer, env, 3, vertices.reshape(-1), np.eye(3, dtype=np.float32).reshape(-1))
+def thick_axis_segments(
+    origin: np.ndarray, direction: np.ndarray, length: float, radius: float, ring: int
+) -> np.ndarray:
+    """A fat axis as a bundle of parallel line segments (mirrors visualize_human.py).
+
+    Isaac Gym's add_lines is always 1 pixel wide, so thickness has to be faked: one
+    centre segment plus `ring` copies offset onto a circle of `radius` perpendicular to
+    `direction`. Returns (1 + ring, 6) float32 -- [x0 y0 z0 x1 y1 z1] per segment.
+    """
+    d = np.asarray(direction, dtype=np.float64)
+    d = d / (np.linalg.norm(d) + 1e-12)
+    # any vector not parallel to d, so the cross products stay well-conditioned
+    seed = np.array([0.0, 0.0, 1.0]) if abs(d[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    u = np.cross(d, seed)
+    u /= np.linalg.norm(u)
+    v = np.cross(d, u)
+
+    angles = 2.0 * np.pi * np.arange(max(0, ring)) / max(1, ring)
+    offsets = np.concatenate(
+        [np.zeros((1, 3)), radius * (np.cos(angles)[:, None] * u + np.sin(angles)[:, None] * v)],
+        axis=0,
+    )
+    o = np.asarray(origin, dtype=np.float64) + offsets
+    return np.concatenate([o, o + length * d], axis=1).astype(np.float32)
+
+
+def add_axes(
+    gym, viewer, env, matrix: np.ndarray, size: float, width: float = 0.0, ring: int = 0
+) -> None:
+    """RGB triad at `matrix`; width > 0 draws each axis as a thick line bundle."""
+    axis_rgb = np.eye(3, dtype=np.float32)  # X red, Y green, Z blue
+    if width <= 0.0 or ring <= 0:
+        starts = np.repeat(matrix[None, :3, 3], 3, axis=0)
+        ends = starts + matrix[:3, :3].T * size
+        vertices = np.stack([starts, ends], axis=1).astype(np.float32)
+        gym.add_lines(viewer, env, 3, vertices.reshape(-1), axis_rgb.reshape(-1))
+        return
+    for axis in range(3):
+        bundle = thick_axis_segments(matrix[:3, 3], matrix[:3, axis], size, width, ring)
+        colors = np.tile(axis_rgb[axis], (bundle.shape[0], 1)).reshape(-1)
+        gym.add_lines(viewer, env, bundle.shape[0], bundle.reshape(-1), colors)
 
 
 def build_dense_heatmap(
@@ -413,12 +473,21 @@ def main() -> None:
     )
     speed = float(os.environ.get("VIS_PLAYBACK_SPEED", "1.0"))
     point_size = float(os.environ.get("VIS_POINT_SIZE", "0.006"))
-    axis_size = float(os.environ.get("VIS_GIZMO_SIZE", "0.08"))
+    # --axis_len wins over the env knob; without it the old VIS_GIZMO_SIZE behaviour stands.
+    axis_size = (
+        options.axis_len
+        if options.axis_len is not None
+        else float(os.environ.get("VIS_GIZMO_SIZE", "0.08"))
+    )
+    axis_width = options.axis_width if options.wrist_axes else 0.0
+    axis_ring = options.axis_lines if options.wrist_axes else 0
     legend = []
     if show_robot:
         legend.append("hands = PREDICTED wrist")
         if not options.hide_gt:
-            legend.append("RGB triads = retarget-GT wrist")
+            legend.append(
+                "RGB triads = retarget-GT wrist" + (" (thick)" if options.wrist_axes else "")
+            )
     if heatmap_frames is not None:
         legend.append("warm band = PREDICTED contact")
     print(
@@ -463,7 +532,7 @@ def main() -> None:
                     set_actor_dofs(gym, env, hands[side], zero_fingers)
                     if not options.hide_gt:
                         gt_world = world_from_obj @ wrist9_matrix(gt_wrist[frame, HAND_SLICES[side]])
-                        add_axes(gym, viewer, env, gt_world, axis_size)
+                        add_axes(gym, viewer, env, gt_world, axis_size, axis_width, axis_ring)
             if heatmap_frames is not None:
                 dense_points, dense_colors = heatmap_frames[frame]
                 if len(dense_points):

@@ -227,15 +227,22 @@ def build_norm_stats(
     )
 
 
-RIGID_JOINTS = [0, 5, 9, 13, 17]  # wrist + MCP knuckles: the quasi-rigid carpus
+# ARCTIC ``mano_joint_coords`` use the MANO joint order, NOT the OpenPose one:
+# 0 wrist, 1-3 index (MCP,PIP,DIP), 4-6 middle, 7-9 pinky, 10-12 ring,
+# 13-15 thumb, 16-20 tips (thumb, index, middle, ring, pinky). Verified on the
+# retargets: joint 13 sits 3.7cm from the wrist (thumb root) while 16-20 are the
+# farthest points. The four MCPs are welded to the palm by the fixed MANO shape
+# (pairwise distances vary by 0.01-0.07mm over a trajectory), so this set is an
+# exact rigid body and carries no finger-flexion information.
+RIGID_JOINTS = [0, 1, 4, 7, 10]  # wrist + index/middle/pinky/ring MCP knuckles
 
 
 def plane_anchor(joints: np.ndarray) -> np.ndarray:
     """(T,21,3) MANO joints -> (T,3,3) palm-plane frame (columns)."""
     wrist = joints[:, 0]
-    x_axis = joints[:, 9] - wrist
+    x_axis = joints[:, 4] - wrist  # middle MCP: palm forward
     x_axis /= np.linalg.norm(x_axis, axis=1, keepdims=True)
-    span = joints[:, 5] - joints[:, 13]
+    span = joints[:, 1] - joints[:, 10]  # index MCP -> ring MCP: palm lateral
     z_axis = np.cross(x_axis, span)
     z_axis /= np.linalg.norm(z_axis, axis=1, keepdims=True)
     return np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=2)
@@ -256,10 +263,11 @@ def carpus_template(entries: list, hand: int) -> np.ndarray:
 def procrustes_anchor(joints: np.ndarray, template: np.ndarray) -> np.ndarray:
     """(T,21,3) joints + (5,3) centred template -> (T,3,3) rigid frame.
 
-    Kabsch fit of the quasi-rigid carpus to a shared template. Substantially
-    steadier than the 3-point palm plane (across-demo rotation-offset spread
-    6-17 deg vs 12-25 deg): MCP points move with finger spread, and the
-    least-squares rigid fit averages that deformation out.
+    Kabsch fit of the rigid carpus to a shared template. Up to a constant
+    offset (which the residual target absorbs) this tracks the 3-point palm
+    plane to within 0.3 deg on the MANO data, but it least-squares over five
+    points, so it degrades gracefully if the keypoints ever carry per-joint
+    noise. Both frames are rigid: they carry hand pose only, no finger flexion.
     """
     points = joints[:, RIGID_JOINTS, :].astype(np.float64)
     centred = points - points.mean(axis=1, keepdims=True)
@@ -452,14 +460,15 @@ def main() -> None:
     parser.add_argument(
         "--human-joints", choices=("wrist", "palm", "rigid", "all"), default="rigid",
         help="how much of the human hand is observed: wrist position only "
-             "(6ch, minimal), wrist+index/pinky MCP (18ch), the quasi-rigid "
-             "carpus wrist+4 MCPs (30ch, final method), or all 21 joints "
-             "(126ch)",
+             "(6ch, minimal, no orientation), wrist+index/pinky MCP (18ch), "
+             "the rigid carpus wrist+4 MCPs (30ch, default), or all 21 joints "
+             "(126ch, the only setting that leaks finger flexion)",
     )
     parser.add_argument(
         "--rot-anchor", choices=("procrustes", "plane"), default="procrustes",
         help="residual rotation anchor: Kabsch fit of the 5-point carpus to a "
-             "shared template (steadier) or the 3-point palm plane",
+             "shared template or the 3-point palm plane (both rigid; they agree "
+             "to 0.3 deg up to a constant offset)",
     )
     parser.add_argument(
         "--rot-loss-weight", type=float, default=2.0,
@@ -511,8 +520,8 @@ def main() -> None:
             )
         joint_subset = {
             "wrist": [0],           # wrist position only — no orientation, no fingers
-            "palm": [0, 5, 17],     # + index/pinky MCP (defines the palm plane)
-            "rigid": RIGID_JOINTS,  # the quasi-rigid carpus (anchor points)
+            "palm": [0, 1, 7],      # + index/pinky MCP (defines the palm plane)
+            "rigid": RIGID_JOINTS,  # the rigid carpus (anchor points)
             "all": list(range(21)),
         }[args.human_joints]
         human_width = 2 * 3 * len(joint_subset)

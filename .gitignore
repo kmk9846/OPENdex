@@ -141,3 +141,8 @@ dexteroushandenvs/videos
 assets/urdf/taochen_assets
 assets/urdf/unidexgrasp_assets
 
+# large data and experiment outputs (retarget GT, wrist predictions, RL runs)
+assets/
+results/
+runs/
+

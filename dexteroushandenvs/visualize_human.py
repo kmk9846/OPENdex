@@ -22,6 +22,13 @@ Camera matches ``visualize_retarget_npz.py``: the same eye/target offsets from t
 frame-0 scene centre, overridable with the same ``VIS_CAM_OFFSET`` /
 ``VIS_CAM_TARGET`` environment variables.
 
+``--white_bg`` is for figure captures: Isaac Gym exposes no viewer background colour,
+so it parks a large white board behind the subject (facing the camera) and drops the
+grey ground grid. The board renders pure white from the default viewpoint; after
+orbiting the camera it can shade to grey, which ``--bg_ambient 0.8`` fixes. Note that
+raising the ambient also washes out a light-coloured object, so leave it at 0 for
+``--show both``. ``--screenshot out.png`` writes one frame and exits.
+
 Trajectories are named like the training config's ``traj_index``: ``09_02`` ->
 ARCTIC ``s09/<object>_use_02``; append ``_grab`` (e.g. ``01_01_grab``) for the grab
 sequences. laptop/notebook/... index their ARCTIC "use_JJ" sequences, matching
@@ -32,6 +39,9 @@ Examples:
     python visualize_human.py --object notebook --traj_id 10_01 --hands right
     python visualize_human.py --object laptop --traj_id 09_02 --joints --no_texture
     python visualize_human.py --object notebook --traj_id 08_03 --show human --loop
+    python visualize_human.py --object microwave --traj_id 04_01 --show human --wrist_axes --loop
+    python visualize_human.py --object microwave --traj_id 04_01 --show human --white_bg \
+        --wrist_axes --screenshot figs/microwave_04_01.png
 """
 
 import os
@@ -40,6 +50,7 @@ import argparse
 from isaacgym import gymapi, gymutil, gymtorch
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -66,6 +77,8 @@ VIEW_IDX = 1
 
 SKIN_COLOR = (0.96, 0.76, 0.62)  # 살구색
 JOINT_COLOR = (0.2, 0.35, 0.9)
+# wrist frame axes, in MANO global_orient order: X, Y, Z
+AXIS_COLORS = ((1.0, 0.15, 0.15), (0.15, 0.9, 0.2), (0.25, 0.45, 1.0))
 
 # Same default viewpoint as visualize_retarget_npz.py, relative to the scene centre.
 CAM_OFFSET = np.array([-0.272, 0.705, 0.597])
@@ -94,10 +107,33 @@ def parse_args():
     p.add_argument("--no_object", action="store_true")
     p.add_argument("--no_texture", action="store_true", help="skip the material.jpg texture")
     p.add_argument("--joints", action="store_true", help="also draw the 21 MANO joints as spheres")
+    p.add_argument("--wrist_axes", action="store_true",
+                   help="draw the MANO wrist frame (X red, Y green, Z blue) at each hand root")
+    p.add_argument("--axis_len", type=float, default=0.07, help="wrist axis length in metres")
+    p.add_argument("--axis_width", type=float, default=0.0025,
+                   help="wrist axis radius in metres (Isaac Gym lines are 1px, so a thick "
+                        "axis is a bundle of parallel lines on a circle of this radius)")
+    p.add_argument("--axis_lines", type=int, default=12,
+                   help="parallel lines per axis ring; higher = smoother/thicker-looking")
     p.add_argument("--subdiv", type=int, default=1,
                    help="midpoint-subdivision levels for the hand wireframe: "
                         "0 = raw MANO (2315 edges/hand), 1 = default (9244), "
                         "2 = very dense (36944, slower)")
+    p.add_argument("--white_bg", action="store_true",
+                   help="stand a large white board behind the scene (and drop the grey "
+                        "ground grid) so screen captures come out on a white background")
+    p.add_argument("--bg_dist", type=float, default=1.5,
+                   help="how far behind the camera target the board sits, in metres")
+    p.add_argument("--bg_size", type=float, default=8.0,
+                   help="board edge length in metres; enlarge if you orbit the camera and "
+                        "the board's edge comes into frame")
+    p.add_argument("--bg_ambient", type=float, default=0.0,
+                   help="with --white_bg, raise the ambient light to this level (0..1). "
+                        "The board is already pure white from the default viewpoint, so "
+                        "this is only needed after orbiting the camera (try 0.8); it also "
+                        "flattens the object's shading. 0 = leave the lighting alone")
+    p.add_argument("--screenshot", type=str, default=None,
+                   help="write the viewer image to this PNG and exit (uses --begin_frame)")
     p.add_argument("--begin_frame", type=int, default=BEGIN_FRAME)
     p.add_argument("--max_frames", type=int, default=None)
     p.add_argument("--fps", type=float, default=30.0)
@@ -171,6 +207,22 @@ def axis_angle_to_quat_xyzw(aa):
     return quat.astype(np.float32)
 
 
+def axis_angle_to_matrix(aa):
+    """(T, 3) axis-angle -> (T, 3, 3) rotation matrices (Rodrigues)."""
+    aa = np.asarray(aa, dtype=np.float64)
+    theta = np.linalg.norm(aa, axis=-1, keepdims=True)
+    axis = np.divide(aa, np.where(theta < 1e-12, 1.0, theta))
+    x, y, z = axis[:, 0], axis[:, 1], axis[:, 2]
+    zero = np.zeros_like(x)
+    skew = np.stack(
+        [zero, -z, y, z, zero, -x, -y, x, zero], axis=-1
+    ).reshape(-1, 3, 3)
+    s = np.sin(theta)[..., None]
+    c = np.cos(theta)[..., None]
+    eye = np.broadcast_to(np.eye(3), skew.shape)
+    return (eye + s * skew + (1.0 - c) * (skew @ skew)).astype(np.float32)
+
+
 def load_sequence(args):
     """Load one ARCTIC sequence: MANO world vertices per hand + object world pose."""
     subject, functional, sub_seq = resolve_sequence(args)
@@ -225,26 +277,30 @@ def load_sequence(args):
             out["hands"][side] = {
                 "verts": posed.vertices.numpy().astype(np.float32),
                 "joints": posed.joints.numpy().astype(np.float32),
+                # global_orient is already world-frame, so its matrix IS the wrist
+                # frame in world coordinates (MANO's root frame is canonical identity).
+                "wrist_rot": axis_angle_to_matrix(params["rot"]),
                 "parents": parents,
                 "edges": mesh_edges(faces),
             }
 
+    per_frame = ("verts", "joints", "wrist_rot")
     lengths = [out["angle"].shape[0]] + [h["verts"].shape[0] for h in out["hands"].values()]
     total = min(lengths)
     begin = max(0, min(args.begin_frame, total - 1))
     for key in ("angle", "obj_quat", "obj_trans"):
         out[key] = out[key][begin:total]
     for hand in out["hands"].values():
-        hand["verts"] = hand["verts"][begin:total]
-        hand["joints"] = hand["joints"][begin:total]
+        for key in per_frame:
+            hand[key] = hand[key][begin:total]
     frames = total - begin
     if args.max_frames is not None:
         frames = min(frames, args.max_frames)
         for key in ("angle", "obj_quat", "obj_trans"):
             out[key] = out[key][:frames]
         for hand in out["hands"].values():
-            hand["verts"] = hand["verts"][:frames]
-            hand["joints"] = hand["joints"][:frames]
+            for key in per_frame:
+                hand[key] = hand[key][:frames]
     out["frames"] = frames
     print(f"[viz] frames     : {frames} (raw {begin}..{begin + frames} of {total})")
     print(f"[viz] hinge angle: {np.rad2deg(out['angle'].min()):.1f} .. "
@@ -307,6 +363,45 @@ def densify(verts, parents):
     return verts
 
 
+def thick_axis_segments(origin, direction, length, radius, ring):
+    """A fat arrow-less axis as a bundle of parallel line segments.
+
+    Isaac Gym's add_lines is always 1 pixel wide, so thickness has to be faked: one
+    centre segment plus `ring` copies offset onto a circle of `radius` perpendicular to
+    `direction`. Returns (1 + ring, 6) float32 -- [x0 y0 z0 x1 y1 z1] per segment.
+    """
+    d = np.asarray(direction, dtype=np.float64)
+    d = d / (np.linalg.norm(d) + 1e-12)
+    # any vector not parallel to d, so the cross products stay well-conditioned
+    seed = np.array([0.0, 0.0, 1.0]) if abs(d[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    u = np.cross(d, seed)
+    u /= np.linalg.norm(u)
+    v = np.cross(d, u)
+
+    angles = 2.0 * np.pi * np.arange(max(0, ring)) / max(1, ring)
+    offsets = np.concatenate(
+        [np.zeros((1, 3)), radius * (np.cos(angles)[:, None] * u + np.sin(angles)[:, None] * v)],
+        axis=0,
+    )
+    o = np.asarray(origin, dtype=np.float64) + offsets
+    return np.concatenate([o, o + length * d], axis=1).astype(np.float32)
+
+
+def look_at_basis(eye, target):
+    """Right-handed frame whose X is the view direction, Y is right, Z is up-ish.
+
+    Used to face the white backdrop at the camera: aligning the board's thin axis with
+    the view direction makes it a flat wall behind the subject whatever the viewpoint.
+    """
+    f = np.asarray(target, dtype=np.float64) - np.asarray(eye, dtype=np.float64)
+    f /= np.linalg.norm(f) + 1e-12
+    r = np.cross(np.array([0.0, 0.0, 1.0]), f)
+    if np.linalg.norm(r) < 1e-6:  # looking straight up/down: world up is useless here
+        r = np.cross(np.array([1.0, 0.0, 0.0]), f)
+    r /= np.linalg.norm(r)
+    return np.stack([f, r, np.cross(f, r)], axis=1)
+
+
 # --------------------------------------------------------------------------------------
 # camera
 # --------------------------------------------------------------------------------------
@@ -363,9 +458,12 @@ def main():
     sim = gym.create_sim(0, 0, gymapi.SIM_PHYSX, sp)
     if sim is None:
         raise RuntimeError("Failed to create sim")
-    plane = gymapi.PlaneParams()
-    plane.normal = gymapi.Vec3(0.0, 0.0, 1.0)
-    gym.add_ground(sim, plane)
+    # The ground plane renders as a grey grid that no API can recolour, so a white
+    # capture simply leaves it out -- playback is kinematic, nothing needs to rest on it.
+    if not args.white_bg:
+        plane = gymapi.PlaneParams()
+        plane.normal = gymapi.Vec3(0.0, 0.0, 1.0)
+        gym.add_ground(sim, plane)
 
     spacing = 1.0
     env = gym.create_env(sim, gymapi.Vec3(-spacing, -spacing, 0.0),
@@ -419,6 +517,40 @@ def main():
             else:
                 print(f"[viz] no texture at {texture_path}; using the URDF material")
 
+    # Backdrop goes in AFTER the object so the object keeps actor index 0 and set_frame's
+    # root_state[0] still addresses it. Isaac Gym has no viewer background-colour API, so
+    # a white photo background is literally a big white board parked behind the subject.
+    if args.white_bg:
+        board_opts = gymapi.AssetOptions()
+        board_opts.fix_base_link = True
+        board_opts.disable_gravity = True
+        board = gym.create_box(sim, 0.05, args.bg_size, args.bg_size, board_opts)
+        basis = look_at_basis(eye, target)
+        pose = gymapi.Transform()
+        pose.p = gymapi.Vec3(*[float(v) for v in (target + args.bg_dist * basis[:, 0])])
+        quat = Rotation.from_matrix(basis).as_quat()  # scipy returns XYZW, as Isaac wants
+        pose.r = gymapi.Quat(*[float(v) for v in quat])
+        # own collision group: the board must never interact with the replayed object
+        board_actor = gym.create_actor(env, board, pose, "backdrop", 1, 0, 0)
+        gym.set_rigid_body_color(env, board_actor, 0, gymapi.MESH_VISUAL,
+                                 gymapi.Vec3(1.0, 1.0, 1.0))
+        print(f"[viz] backdrop   : {args.bg_size:.1f} m board {args.bg_dist:.2f} m behind "
+              f"the camera target, ground grid off")
+        if args.bg_ambient > 0.0:
+            # Rendered brightness scales with intensity * ambient (measured: a white
+            # surface goes 66 -> 255 grey levels as the product goes 0 -> 1), so the
+            # intensity stays pinned at 1 and only the ambient term is raised. Flooding
+            # the scene with ambient is also what flattens out the grey shadow the
+            # object would otherwise cast onto the board.
+            level = float(np.clip(args.bg_ambient, 0.0, 1.0))
+            gym.set_light_parameters(
+                sim, 0,
+                gymapi.Vec3(1.0, 1.0, 1.0),
+                gymapi.Vec3(level, level, level),
+                gymapi.Vec3(1.0, 1.0, -1.0),
+            )
+            print(f"[viz] lighting   : ambient raised to {level:.2f}")
+
     gym.prepare_sim(sim)
     root_state = gymtorch.wrap_tensor(gym.acquire_actor_root_state_tensor(sim))
     dof_state = gymtorch.wrap_tensor(gym.acquire_dof_state_tensor(sim))
@@ -445,6 +577,11 @@ def main():
     joint_geom = gymutil.WireframeSphereGeometry(
         0.004, 6, 6, gymapi.Transform(), color=JOINT_COLOR
     )
+    n_axis_lines = 1 + max(0, args.axis_lines)
+    axis_colors = [
+        np.tile(np.array(c, dtype=np.float32), (n_axis_lines, 1)).reshape(-1)
+        for c in AXIS_COLORS
+    ]
 
     def set_frame(t):
         if obj_actor is None:
@@ -474,6 +611,17 @@ def main():
                 (verts[edges[:, 0]], verts[edges[:, 1]]), axis=1
             ).astype(np.float32).reshape(-1)
             gym.add_lines(viewer, env, edges.shape[0], segments, line_colors[side])
+            if args.wrist_axes:
+                # MANO joint 0 is the wrist; wrist_rot's columns are its world X/Y/Z.
+                wrist = hand["joints"][t][0]
+                rot = hand["wrist_rot"][t]
+                for axis in range(3):
+                    bundle = thick_axis_segments(
+                        wrist, rot[:, axis], args.axis_len, args.axis_width,
+                        args.axis_lines,
+                    )
+                    gym.add_lines(viewer, env, bundle.shape[0], bundle.reshape(-1),
+                                  axis_colors[axis])
             if args.joints:
                 for p in hand["joints"][t]:
                     tf = gymapi.Transform()
@@ -495,6 +643,12 @@ def main():
             gym.step_graphics(sim)
             draw_hands(frame)
             gym.draw_viewer(viewer, sim, True)
+            if args.screenshot:
+                path = os.path.abspath(args.screenshot)
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                gym.write_viewer_image_to_file(viewer, path)
+                print(f"[viz] screenshot : {path} (frame {frame})")
+                break
             gym.sync_frame_time(sim)
         frame += 1
         if frame >= seq["frames"]:

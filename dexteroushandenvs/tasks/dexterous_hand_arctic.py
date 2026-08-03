@@ -654,24 +654,34 @@ class DexterousHandArctic(BaseTask):
         # legacy curriculum predictions used the rollout condition instead.
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         object_name = self.used_training_objects[0]
-        retarget_gt_path = os.path.join(
-            repo,
-            "results/retarget_gt",
-            object_name,
-            f"{object_name}_{self.traj_index}_retarget_wristcontact_gt.npz",
-        )
+        # export_retarget_wristcontact_gt.py derives the traj token from the
+        # asset folder name (s_04_01 -> "_04_01"), so its exports carry a
+        # double underscore: box__04_01_retarget_wristcontact_gt.npz. Accept
+        # the plain single-underscore form too for hand-named files.
+        gt_dir = os.path.join(repo, "results/retarget_gt", object_name)
+        retarget_gt_candidates = [
+            os.path.join(
+                gt_dir,
+                f"{object_name}_{sep}{self.traj_index}_retarget_wristcontact_gt.npz",
+            )
+            for sep in ("_", "")
+        ]
         legacy_condition_path = os.path.join(
             repo, "results/wrist_curriculum/data/condition.npz"
         )
-        if os.path.isfile(retarget_gt_path):
-            condition_path = retarget_gt_path
-        elif os.path.isfile(legacy_condition_path):
-            condition_path = legacy_condition_path
-        else:
+        condition_path = next(
+            (
+                path
+                for path in retarget_gt_candidates + [legacy_condition_path]
+                if os.path.isfile(path)
+            ),
+            None,
+        )
+        if condition_path is None:
             raise FileNotFoundError(
                 f"{prediction_path} is a raw canonical-frame prediction and "
-                f"needs object poses, but neither {retarget_gt_path} nor "
-                f"{legacy_condition_path} exists"
+                f"needs object poses, but none of "
+                f"{retarget_gt_candidates + [legacy_condition_path]} exist"
             )
         print(f"Wrist prediction world frame from: {condition_path}")
         with np.load(condition_path, allow_pickle=False) as condition:
@@ -1372,13 +1382,12 @@ class DexterousHandArctic(BaseTask):
             used_sub_seq_list = ["01", "02", "03", "04"]
  
         else:
+            # The retarget data indexes every object (laptop and capsulemachine
+            # included) by its ARCTIC "use_JJ" sequences — the sub-sequence
+            # layout (e.g. capsulemachine 08_01..08_04) only exists for "use";
+            # grab sequences are a single _01 per subject. Request grab
+            # explicitly via a "_grab" traj_index suffix.
             self.functional = ["use"]
-            # The regrind retarget data indexes laptop by its ARCTIC "use_JJ"
-            # sequences (verified by frame count), so laptop stays "use" here;
-            # only capsulemachine is genuinely grab-only.
-            if self.used_training_objects[0] == "capsulemachine":
-                self.functional = ["grab"]
-
             if self.traj_index.split("_")[-1] == "grab":
                 self.functional = ["grab"]
             
@@ -1609,12 +1618,12 @@ class DexterousHandArctic(BaseTask):
 
         # create support box asset
         support_box_dims = gymapi.Vec3(0.15, 0.15, 0.20)
-        if self.used_training_objects[0] == "microwave":
+        if self.used_training_objects[0] in ["microwave", "notebook", "espressomachine"]:
             # Microwave footprint is roughly 24 x 28 cm in ARCTIC.
             support_box_dims = gymapi.Vec3(0.30, 0.30, 0.20)
-        if self.used_training_objects[0] == "notebook":
-            # Notebook slides over a wide range; use a larger resting box.
-            support_box_dims = gymapi.Vec3(0.3, 0.3, 0.20) ## 0.15 0.3 0.2
+        # if self.used_training_objects[0] == "notebook":
+        #     # Notebook slides over a wide range; use a larger resting box.
+        #     support_box_dims = gymapi.Vec3(0.3, 0.3, 0.20) ## 0.15 0.3 0.2
         if self.used_training_objects[0] == "laptop":
             # Notebook slides over a wide range; use a larger resting box.
             support_box_dims = gymapi.Vec3(0.40, 0.30, 0.20)
@@ -1643,9 +1652,11 @@ class DexterousHandArctic(BaseTask):
         # if self.used_training_objects[0] == "notebook":
         #     # Notebook starts near (X~+0.11, Y~-0.10); center the larger box there.
         #     support_box_pose.p = gymapi.Vec3(0.11, -0.10, 0.5 * (2 * table_dims.z + support_box_dims.z))
-        if self.used_training_objects[0] in ["espressomachine", "microwave"]:
+        if self.used_training_objects[0] == "ketchup":
             support_box_pose.p = gymapi.Vec3(0.1, -0.10, 0.5 * (2 * table_dims.z + support_box_dims.z))
-        if self.used_training_objects[0] == "microwave":
+        # if self.used_training_objects[0] in ["espressomachine", "microwave"]:
+        #     support_box_pose.p = gymapi.Vec3(0.1, -0.10, 0.5 * (2 * table_dims.z + support_box_dims.z))
+        if self.used_training_objects[0] in ["espressomachine", "microwave"]:
             support_box_pose.p = gymapi.Vec3(
                 0.1,
                 -0.20,
