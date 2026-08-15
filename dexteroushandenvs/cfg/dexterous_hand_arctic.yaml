@@ -93,7 +93,7 @@ env:
   # === object tracking-deviation reset thresholds =========================
   object_pos_reset: 0.05        # [m] object-pos deviation that triggers reset
   object_rot_reset: 0.5         # [rad] object-rot deviation that triggers reset
-  object_joint_reset: 0.9     # [rad] articulated-joint deviation reset 0.5
+  object_joint_reset: 0.5     # [rad] articulated-joint deviation reset 0.5
   #                             #       (default per object: espressomachine 0.2, else 1.0)
 
   # === reward: predicted-contact term (active with --wrist_pred_path) =====

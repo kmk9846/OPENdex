@@ -59,6 +59,9 @@ if __name__ == '__main__':
     if args.traj_index:
         cfg["env"]["traj_index"] = args.traj_index
 
+    if args.object_scale != 1.0:
+        cfg["env"]["object_scale"] = args.object_scale
+
     if args.wrist_pred_path:
         cfg["env"]["wrist_pred_path"] = args.wrist_pred_path
 
@@ -81,6 +84,8 @@ if __name__ == '__main__':
             cfg["experiment_name"] += "_{}".format(i)
             cfg["experiment_name"] += "_{}".format(args.hand)
             cfg["experiment_name"] += "_{}".format(args.traj_index)
+            if args.object_scale != 1.0:
+                cfg["experiment_name"] += "_x{:03d}".format(round(args.object_scale * 100))
             if args.use_fingertip_reward:
                 cfg["experiment_name"] += "_use_fingertip_reward"
             if args.use_hierarchy:

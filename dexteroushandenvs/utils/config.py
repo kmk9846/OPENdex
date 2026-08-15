@@ -438,6 +438,17 @@ def get_args(benchmark=False, use_rlg_config=False):
             "help": "manipulated object type (only in ARCTIC)",
         },
         {
+            "name": "--object_scale",
+            "type": float,
+            "default": 1.0,
+            "help": "uniform size multiplier for the manipulated object (only in "
+                    "ARCTIC). Loads arctic_assets/object_urdf/<object>_x<percent>.urdf "
+                    "(e.g. 1.3 -> microwave_x130.urdf, written by "
+                    "make_scaled_arctic_seq.py) and lowers/widens the support box to "
+                    "keep the same resting relationship as the unscaled object. "
+                    "1.0 keeps the stock URDF and support box",
+        },
+        {
             "name": "--hand",
             "type": str,
             "default": "shadow",

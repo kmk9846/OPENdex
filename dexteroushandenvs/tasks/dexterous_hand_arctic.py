@@ -166,7 +166,25 @@ class DexterousHandArctic(BaseTask):
         
         if self.used_training_objects[0] == "all":
             self.used_training_objects = ["box", "capsulemachine", "espressomachine", "ketchup", "laptop", "microwave", "mixer", "notebook", "phone", "scissors", "waffleiron"]
-        
+
+        # Object size study: --object_scale 1.3 swaps in the pre-generated
+        # <object>_x130.urdf (make_scaled_arctic_seq.py). The tag is dot-free
+        # because Isaac Gym guesses the asset format from the extension and
+        # silently loads an empty asset from "microwave_x1.30.urdf".
+        self.object_scale = float(self.cfg["env"].get("object_scale", 1.0))
+        if self.object_scale != 1.0:
+            tag = f"x{round(self.object_scale * 100):03d}"
+            for name in self.used_training_objects:
+                scaled = f"arctic_assets/object_urdf/{name}_{tag}.urdf"
+                if not os.path.isfile(self._asset_abspath(scaled)):
+                    raise FileNotFoundError(
+                        f"--object_scale {self.object_scale} needs {scaled}; generate it "
+                        f"with make_scaled_arctic_seq.py --object {name} "
+                        f"--scale {self.object_scale}"
+                    )
+                self.asset_files_dict[name] = scaled
+            print(f"object_scale {self.object_scale}: using {self.asset_files_dict[self.used_training_objects[0]]}")
+
         self.obs_type = self.cfg["env"]["observationType"]
 
         print("Obs type:", self.obs_type)
@@ -881,15 +899,9 @@ class DexterousHandArctic(BaseTask):
         from pathlib import Path
 
         object_name = self.used_training_objects[0]
-        urdf_path = Path(
-            os.path.abspath(
-                os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)),
-                    "../../assets/arctic_assets/object_urdf",
-                    f"{object_name}.urdf",
-                )
-            )
-        )
+        # Same asset as the simulated object, so a scaled run samples the scaled
+        # surface and pred_contact channel i keeps pointing at the same point.
+        urdf_path = Path(self._asset_abspath(self.asset_files_dict[object_name]))
         # Identical sampling to export_retarget_wristcontact_gt.py so channel i
         # of pred_contact corresponds to exactly this surface point.
         samples = sample_collision_meshes(
@@ -1116,6 +1128,53 @@ class DexterousHandArctic(BaseTask):
         plane_params = gymapi.PlaneParams()
         plane_params.normal = gymapi.Vec3(0.0, 0.0, 1.0)
         self.gym.add_ground(self.sim, plane_params)
+
+    def _asset_abspath(self, relative_path):
+        """Resolve a path relative to the ``../assets`` root used by _create_envs."""
+        return os.path.abspath(
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "../../assets", relative_path
+            )
+        )
+
+    def _support_box_fit(self, object_name):
+        """Where the SCALED object actually rests: (centre_xy, extent_xy, drop).
+
+        The mesh scales about its own local origin while the demonstrated root pose
+        stays put, so the object's world-frame footprint both moves and resizes.
+        Two consequences, and the second one is easy to miss:
+
+        * ``drop`` -- the base's world minimum z shifts by
+          ``(scale - 1) * |min_z of the initially-rotated unscaled mesh|``. Lower
+          the box top by this to preserve the resting relationship the unscaled
+          setup has (a ~5 mm penetration for the microwave, not zero).
+        * ``centre`` -- the footprint migrates toward the object's local origin as
+          the scale shrinks. The hand-tuned box xy is only valid at scale 1.0: for
+          the microwave the box sits at (0.1, -0.20) while the object origin is at
+          (0.178, -0.126), so at scale 0.1 the footprint lands at (0.167, -0.127)
+          -- 7 cm away from a box that is itself only 3 cm wide by then. The object
+          ends up with nothing under it. So the box has to follow the footprint
+          instead of keeping the tuned offset.
+        """
+        from pathlib import Path
+        from scipy.spatial.transform import Rotation
+
+        from rollout_data_utils import load_collision_meshes
+
+        stock = self._asset_abspath(
+            f"arctic_assets/object_urdf/{object_name}.urdf"
+        )
+        meshes = load_collision_meshes(Path(stock), lambda name: name in {"bottom", "top"})
+        vertices = np.concatenate([mesh.vertices for mesh in meshes.values()], axis=0)
+        # obj_params rows are [articulation, rotvec3, trans3]; the door angle only
+        # moves the top part, and the base is what the box has to hold up.
+        state = self.obj_params[0, 0].cpu().numpy().astype(np.float64)
+        rotated = vertices @ Rotation.from_rotvec(state[1:4]).as_matrix().T
+        drop = (self.object_scale - 1.0) * abs(float(rotated[:, 2].min()))
+        world = self.object_scale * rotated + state[4:7]
+        centre = (float(world[:, 0].mean()), float(world[:, 1].mean()))
+        extent = (float(np.ptp(world[:, 0])), float(np.ptp(world[:, 1])))
+        return centre, extent, drop
 
     def create_object_asset_dict(self, asset_root):
         self.object_asset_dict = {}
@@ -1627,6 +1686,32 @@ class DexterousHandArctic(BaseTask):
         if self.used_training_objects[0] == "laptop":
             # Notebook slides over a wide range; use a larger resting box.
             support_box_dims = gymapi.Vec3(0.40, 0.30, 0.20)
+        scaled_box_centre = None
+        if self.object_scale != 1.0:
+            # Fit the box to where the scaled object actually lands, in all three
+            # axes. The per-object xy offsets below are hand-tuned for scale 1.0
+            # only -- see _support_box_fit for why keeping them strands a shrunken
+            # object off the box entirely. SLACK reproduces the clearance the
+            # unscaled microwave has (0.30 m box under a 0.28 m footprint).
+            SLACK = 0.02
+            scaled_box_centre, extent, drop = self._support_box_fit(
+                self.used_training_objects[0]
+            )
+            support_box_dims = gymapi.Vec3(
+                extent[0] + SLACK, extent[1] + SLACK, support_box_dims.z - drop
+            )
+            print(
+                f"object_scale {self.object_scale}: support box -> "
+                f"{support_box_dims.x:.3f} x {support_box_dims.y:.3f} x "
+                f"{support_box_dims.z:.3f} m at "
+                f"({scaled_box_centre[0]:.3f}, {scaled_box_centre[1]:.3f}) "
+                f"(top {'lowered' if drop >= 0 else 'raised'} {abs(drop) * 100:.1f} cm)"
+            )
+            if support_box_dims.z <= 0.0:
+                raise ValueError(
+                    f"object_scale {self.object_scale} sinks the object {drop:.3f} m, "
+                    f"below the support box height; raise the table or lower the scale"
+                )
         support_box_asset_options = gymapi.AssetOptions()
         support_box_asset_options.fix_base_link = True
         support_box_asset_options.flip_visual_attachments = True
@@ -1660,6 +1745,13 @@ class DexterousHandArctic(BaseTask):
             support_box_pose.p = gymapi.Vec3(
                 0.1,
                 -0.20,
+                0.5 * (2 * table_dims.z + support_box_dims.z),
+            )
+        if scaled_box_centre is not None:
+            # Overrides every hand-tuned offset above: those are scale-1.0 values.
+            support_box_pose.p = gymapi.Vec3(
+                scaled_box_centre[0],
+                scaled_box_centre[1],
                 0.5 * (2 * table_dims.z + support_box_dims.z),
             )
         support_box_pose.r = gymapi.Quat().from_euler_zyx(-0, 0, 0.0)

@@ -70,6 +70,13 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("--object", default="microwave")
     parser.add_argument("--traj", default="04_01")
     parser.add_argument(
+        "--object-urdf", type=Path, default=None,
+        help="object URDF to draw, sample and articulate; default: "
+             "assets/arctic_assets/object_urdf/<object>.urdf. Point this at a scaled "
+             "URDF when the prediction was made for a resized object, otherwise the "
+             "viewer draws the original size under a prediction made for another one",
+    )
+    parser.add_argument(
         "--contact-side", choices=("combined", "left", "right"), default="combined"
     )
     parser.add_argument(
@@ -373,7 +380,7 @@ def main() -> None:
     contact_pts = gt["contact_pts"]
     door = obj_state[:, 0]
     split = str(pred["split"]) if "split" in pred.files else "?"
-    object_urdf = OBJECT_URDF_DIR / f"{options.object}.urdf"
+    object_urdf = options.object_urdf or OBJECT_URDF_DIR / f"{options.object}.urdf"
     if not object_urdf.is_file():
         raise FileNotFoundError(object_urdf)
     hinge = parse_revolute_joint(object_urdf)

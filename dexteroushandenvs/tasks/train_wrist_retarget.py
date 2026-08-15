@@ -43,6 +43,12 @@ Generalisation fixes (2026-07-28, motivated by ``diagnose_wrist_modes.py``):
   ambiguity that floors object-only prediction. This turns the model into a
   learned retargeter and is the main lever for unseen-trajectory accuracy.
 
+* ``--robot <name>`` (off by default): append the robot's per-finger kinematic
+  structure tokens (``export_robot_structure_tokens.py``) to the decoder's
+  cross-attention memory. With a single embodiment in the data this input is
+  constant, so it exists for the multi-hand setting (Allegro + Shadow) where
+  the targets differ per hand and the tokens let one model serve them all.
+
 Run (objdex env, single GPU):
     python tasks/train_wrist_retarget.py --run retarget_all
 Hold out trajectories from training (still evaluated, marked heldout):
@@ -97,7 +103,7 @@ class WristContactACT(nn.Module):
     """
 
     def __init__(self, d: int = 512, nhead: int = 4, ff: int = 1024,
-                 cond_width: int = 3072 + 7):
+                 cond_width: int = 3072 + 7, robot_width: int = 0):
         super().__init__()
         self.cond_in = nn.Sequential(nn.Linear(cond_width, d), nn.GELU(), nn.Linear(d, d))
         encoder_layer = nn.TransformerEncoderLayer(
@@ -112,9 +118,26 @@ class WristContactACT(nn.Module):
         self.contact_out = nn.Linear(d, CONTACT_W)
         self.wrist_out = nn.Linear(d, WRIST_W)
         self.register_buffer("pe", sinusoidal_table(WIN, d), persistent=False)
+        # Embodiment conditioning: per-finger kinematic structure tokens
+        # (export_robot_structure_tokens.py) appended to the cross-attention
+        # memory. Created last so a robot_width=0 model matches the historical
+        # parameter set (and its RNG init draws) exactly.
+        if robot_width:
+            self.robot_in = nn.Sequential(
+                nn.Linear(robot_width, d), nn.GELU(), nn.Linear(d, d)
+            )
+            self.robot_type = nn.Parameter(torch.randn(d) * 0.02)
 
-    def encode(self, cond: torch.Tensor) -> torch.Tensor:
-        return self.encoder(self.cond_in(cond) + self.pe[None])
+    def encode(self, cond: torch.Tensor, robot: torch.Tensor | None = None) -> torch.Tensor:
+        memory = self.encoder(self.cond_in(cond) + self.pe[None])
+        if robot is not None:
+            # (K, robot_width) structure tokens, shared across the batch; no
+            # positional encoding — the token set is order-free.
+            tokens = self.robot_in(robot) + self.robot_type
+            memory = torch.cat(
+                [memory, tokens[None].expand(memory.shape[0], -1, -1)], dim=1
+            )
+        return memory
 
     def predict(self, memory: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = (self.query + self.pe)[None].expand(memory.shape[0], -1, -1)
@@ -302,6 +325,7 @@ def evaluate(
     eval_stride: int = 16,
     cond_wrist: bool = False,
     wrist_residual: bool = False,
+    robot_tokens: torch.Tensor | None = None,
 ) -> list[dict]:
     device = cond_n.device
     ema.eval()
@@ -339,7 +363,11 @@ def evaluate(
                 window = torch.cat(
                     [window, context_n.view(1, 1, -1).expand(1, WIN, -1)], dim=-1
                 )
-            memory = ema.encode(window)
+            memory = (
+                ema.encode(window, robot_tokens)
+                if robot_tokens is not None
+                else ema.encode(window)
+            )
             if isinstance(ema, WristContactACT):
                 contact_hat, wrist_hat = ema.predict(memory)
             else:
@@ -441,6 +469,17 @@ def main() -> None:
     )
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument(
+        "--robot", default="",
+        help="condition on this robot's kinematic structure tokens "
+             "(results/robot_tokens/<robot>.npz from "
+             "export_robot_structure_tokens.py); empty = no embodiment input "
+             "(the historical model)",
+    )
+    parser.add_argument(
+        "--robot-tokens", type=Path, default=None,
+        help="explicit token npz path (overrides the --robot lookup)",
+    )
+    parser.add_argument(
         "--model", choices=("act", "diffusion"), default="act",
         help="'act' = deterministic chunk regression (smooth), 'diffusion' = DDIM",
     )
@@ -499,10 +538,31 @@ def main() -> None:
         )
     if wrist_residual and not cond_human:
         raise SystemExit("--wrist-residual requires --cond-human on")
+    if args.model == "diffusion" and (args.robot or args.robot_tokens):
+        raise SystemExit("--robot is implemented for --model act only")
 
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+
+    robot_tokens = None
+    robot_np = None
+    if args.robot or args.robot_tokens:
+        tokens_path = args.robot_tokens or (
+            REPO / "results/robot_tokens" / f"{args.robot}.npz"
+        )
+        if not tokens_path.is_file():
+            raise SystemExit(
+                f"No robot tokens at {tokens_path} — run "
+                f"export_robot_structure_tokens.py --robot {args.robot or '<name>'}"
+            )
+        robot_np = np.load(tokens_path)["tokens"].astype(np.float32)
+        robot_tokens = torch.tensor(robot_np, device=device)
+        print(
+            f"[train] robot tokens: {args.robot or tokens_path.stem} "
+            f"{tuple(robot_np.shape)} from {tokens_path}"
+        )
+    robot_width = 0 if robot_np is None else robot_np.shape[1]
 
     trajectories = load_trajectories(args.gt_glob)
     holdout = {t.strip() for t in args.holdout.split(",") if t.strip()}
@@ -615,7 +675,9 @@ def main() -> None:
 
     cond_width = COND_W + human_width + (WRIST_W if cond_wrist else 0)
     net = (
-        WristContactACT(cond_width=cond_width) if args.model == "act" else WristContactNet()
+        WristContactACT(cond_width=cond_width, robot_width=robot_width)
+        if args.model == "act"
+        else WristContactNet()
     ).to(device)
     ema = copy.deepcopy(net)
     for parameter in ema.parameters():
@@ -674,8 +736,12 @@ def main() -> None:
                 "train_trajs": train_names,
                 "holdout": sorted(holdout),
                 "model_type": args.model,
+                # Embedded so deployment needs no robot_tokens npz lookup.
+                "robot": args.robot or None,
+                "robot_tokens": robot_np,
                 "arch": {
                     "d": 512, "nhead": 4, "ff": 1024, "win": WIN,
+                    "robot_width": robot_width,
                     "cond_width": cond_width, "cond_wrist": cond_wrist,
                     "randomize_base": randomize_base, "cond_human": cond_human,
                     "human_joints": args.human_joints if cond_human else None,
@@ -691,7 +757,7 @@ def main() -> None:
     def run_eval(step: int) -> None:
         rows = evaluate(
             ema, diffusion, stats, trajectories, cond_n, names, holdout, run_dir,
-            step, args.eval_stride, cond_wrist, wrist_residual,
+            step, args.eval_stride, cond_wrist, wrist_residual, robot_tokens,
         )
         for row in rows:
             curve_writer.writerow(row)
@@ -781,7 +847,7 @@ def main() -> None:
             context = context + torch.randn_like(context) * ctx_noise
             cond = torch.cat([cond, context.unsqueeze(1).expand(-1, WIN, -1)], dim=-1)
         if args.model == "act":
-            pred_c, pred_w = net.predict(net.encode(cond))
+            pred_c, pred_w = net.predict(net.encode(cond, robot_tokens))
         else:
             t = torch.randint(0, DIFFUSION_STEPS, (args.batch_size,), device=device)
             x_c = diffusion.add_noise(gt_c, torch.randn_like(gt_c), t)

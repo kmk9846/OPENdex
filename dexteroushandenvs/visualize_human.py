@@ -40,6 +40,9 @@ Examples:
     python visualize_human.py --object laptop --traj_id 09_02 --joints --no_texture
     python visualize_human.py --object notebook --traj_id 08_03 --show human --loop
     python visualize_human.py --object microwave --traj_id 04_01 --show human --wrist_axes --loop
+    python visualize_human.py --object microwave --traj_id 04_91 --cup --loop \
+        --raw_root results/custom_arctic/raw_seqs \
+        --mano_dir /home/david/ICRA_2026/arctic/data/body_models/mano
     python visualize_human.py --object microwave --traj_id 04_01 --show human --white_bg \
         --wrist_axes --screenshot figs/microwave_04_01.png
 """
@@ -105,6 +108,14 @@ def parse_args():
                         "both = hands + object (default). Coarse selector on top of "
                         "--hands / --no_object; --hands still picks which hand(s).")
     p.add_argument("--no_object", action="store_true")
+    p.add_argument("--cup", action="store_true",
+                   help="also replay a carried object written alongside the sequence as "
+                        "<stem>.cup.npy by make_custom_arctic_seq.py. raw_seqs has no "
+                        "slot for a second object, so it travels in its own file: a dict "
+                        "of per-frame world poses plus the URDF that produced them. "
+                        "Ignored under --show human, which draws no objects at all")
+    p.add_argument("--cup_urdf", type=str, default=None,
+                   help="override the URDF recorded in the .cup.npy file")
     p.add_argument("--no_texture", action="store_true", help="skip the material.jpg texture")
     p.add_argument("--joints", action="store_true", help="also draw the 21 MANO joints as spheres")
     p.add_argument("--wrist_axes", action="store_true",
@@ -243,7 +254,23 @@ def load_sequence(args):
         "obj_quat": axis_angle_to_quat_xyzw(object_rotation_world(processed_path, obj_params)),
         "obj_trans": (obj_params[:, 4:7] / 1000.0).astype(np.float32),  # ARCTIC stores mm
         "hands": {},
+        "cup": None,
     }
+
+    if args.cup and not args.no_object:
+        cup_path = os.path.join(args.raw_root, subject, f"{stem}.cup.npy")
+        if not os.path.isfile(cup_path):
+            raise SystemExit(f"--cup given but not found: {cup_path}")
+        cup = np.load(cup_path, allow_pickle=True).item()
+        # Already world-frame poses, unlike the object above -- the generator resolved
+        # them against the object frame it wrote out, so there is nothing to lift here.
+        out["cup"] = {
+            "pose": np.asarray(cup["pose"], dtype=np.float32),
+            "urdf": args.cup_urdf or cup["urdf"],
+        }
+        print(f"[viz] cup        : {out['cup']['urdf']} "
+              f"({len(out['cup']['pose'])} poses, grasped by the {cup.get('hand', '?')} "
+              f"hand at frame {cup.get('grasp_frame', '?')})")
 
     sides = {"both": ("left", "right"), "left": ("left",), "right": ("right",), "none": ()}[args.hands]
     if sides:
@@ -286,6 +313,8 @@ def load_sequence(args):
 
     per_frame = ("verts", "joints", "wrist_rot")
     lengths = [out["angle"].shape[0]] + [h["verts"].shape[0] for h in out["hands"].values()]
+    if out["cup"] is not None:
+        lengths.append(out["cup"]["pose"].shape[0])
     total = min(lengths)
     begin = max(0, min(args.begin_frame, total - 1))
     for key in ("angle", "obj_quat", "obj_trans"):
@@ -293,6 +322,8 @@ def load_sequence(args):
     for hand in out["hands"].values():
         for key in per_frame:
             hand[key] = hand[key][begin:total]
+    if out["cup"] is not None:
+        out["cup"]["pose"] = out["cup"]["pose"][begin:total]
     frames = total - begin
     if args.max_frames is not None:
         frames = min(frames, args.max_frames)
@@ -301,6 +332,8 @@ def load_sequence(args):
         for hand in out["hands"].values():
             for key in per_frame:
                 hand[key] = hand[key][:frames]
+        if out["cup"] is not None:
+            out["cup"]["pose"] = out["cup"]["pose"][:frames]
     out["frames"] = frames
     print(f"[viz] frames     : {frames} (raw {begin}..{begin + frames} of {total})")
     print(f"[viz] hinge angle: {np.rad2deg(out['angle'].min()):.1f} .. "
@@ -517,6 +550,31 @@ def main():
             else:
                 print(f"[viz] no texture at {texture_path}; using the URDF material")
 
+    # The carried object goes in right after the articulated one, so both keep the low,
+    # stable actor indices set_frame writes to and the backdrop stays last.
+    cup_index = None
+    if seq["cup"] is not None:
+        cup_urdf = seq["cup"]["urdf"]
+        if not os.path.isfile(cup_urdf):
+            raise SystemExit(f"Cup URDF not found: {cup_urdf}")
+        cup_opts = gymapi.AssetOptions()
+        cup_opts.fix_base_link = False
+        cup_opts.disable_gravity = True
+        cup_opts.override_com = True
+        cup_opts.override_inertia = True
+        cup_root = os.path.dirname(os.path.dirname(cup_urdf))
+        cup_asset = gym.load_asset(
+            sim, cup_root, os.path.relpath(cup_urdf, cup_root), cup_opts
+        )
+        if cup_asset is None:
+            raise RuntimeError(f"Failed to load asset: {cup_urdf}")
+        # Same collision group as the object but its own filter bit: the replay is
+        # kinematic, and a cup resolving contacts against the microwave it is being
+        # lifted out of would fight the poses being written in.
+        cup_actor = gym.create_actor(env, cup_asset, start, "cup", 0, 2, 0)
+        cup_index = 1 if obj_actor is not None else 0
+        print(f"[viz] cup actor  : {os.path.basename(cup_urdf)} (actor {cup_index})")
+
     # Backdrop goes in AFTER the object so the object keeps actor index 0 and set_frame's
     # root_state[0] still addresses it. Isaac Gym has no viewer background-colour API, so
     # a white photo background is literally a big white board parked behind the subject.
@@ -584,11 +642,16 @@ def main():
     ]
 
     def set_frame(t):
-        if obj_actor is None:
+        if obj_actor is None and cup_index is None:
             return
-        root_state[0, 0:3] = torch.from_numpy(seq["obj_trans"][t])
-        root_state[0, 3:7] = torch.from_numpy(seq["obj_quat"][t])
-        root_state[0, 7:13] = 0.0
+        if obj_actor is not None:
+            root_state[0, 0:3] = torch.from_numpy(seq["obj_trans"][t])
+            root_state[0, 3:7] = torch.from_numpy(seq["obj_quat"][t])
+            root_state[0, 7:13] = 0.0
+        if cup_index is not None:
+            # stored as [x y z qx qy qz qw], which is the root state's own layout
+            root_state[cup_index, 0:7] = torch.from_numpy(seq["cup"]["pose"][t])
+            root_state[cup_index, 7:13] = 0.0
         if n_obj_dof > 0:
             dof_state[:, 0] = float(seq["angle"][t])
             dof_state[:, 1] = 0.0
