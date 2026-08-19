@@ -101,8 +101,10 @@ class DexterousHandArctic(BaseTask):
         # predicted contact map (train_wrist_retarget.py pred_*.npz). Adds a
         # hand-centered BPS of the predicted contact region to the policy
         # observation and a coverage/penalty reward term.
+        # use_contact_target=False in cfg (--no_contact_target) forces the
+        # ablation path even when the npz carries pred_contact.
         self.use_contact_target = False
-        if self.wrist_pred_path:
+        if self.wrist_pred_path and bool(self.cfg["env"].get("use_contact_target", True)):
             probe_path = os.path.abspath(os.path.expanduser(self.wrist_pred_path))
             if os.path.isfile(probe_path):
                 with np.load(probe_path, allow_pickle=False) as probe:
@@ -162,6 +164,9 @@ class DexterousHandArctic(BaseTask):
 
         self.used_training_objects = self.cfg["env"]["used_training_objects"]
         self.used_hand_type = self.cfg["env"]["used_hand_type"]
+        # Both supported Allegro and Shadow assets use the same fixed-base
+        # xArm6 chain as their first six movable joints.
+        self.is_xarm_hand = self.used_hand_type in ("allegro", "shadow")
         self.traj_index = self.cfg["env"]["traj_index"]
         
         if self.used_training_objects[0] == "all":
@@ -191,15 +196,20 @@ class DexterousHandArctic(BaseTask):
 
         self.num_point_cloud_feature_dim = 384
         self.one_frame_num_obs = 178
+        # The full-state tail stores one contact bit per rigid body. The
+        # xArm6+Shadow assets have five more bodies per hand than the legacy
+        # UR10+Shadow assets (40 instead of 35), hence ten extra channels.
+        full_state_size = 581 if self.used_hand_type == "shadow" else 571
         self.num_obs_dict = {
-            "full_state": 571,
+            "full_state": full_state_size,
         }
         if self.use_contact_target:
             # Per hand: 32 BPS distances + centroid-relative vector (3) + valid
-            # flag (1) -> 72 extra observation channels appended at index 571.
+            # flag (1) -> 72 extra observation channels appended after the
+            # embodiment-specific full-state block.
             self.num_obs_dict["full_state"] += 2 * (self.contact_bps_channels + 4)
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.contact_sensor_names = ["link1", "link2", "link3", "link4", "link5"]
         else:
             self.contact_sensor_names = ["wrist_2_link", "wrist_1_link", "shoulder_link", "upper_arm_link", "forearm_link"]
@@ -356,7 +366,7 @@ class DexterousHandArctic(BaseTask):
         ]
         # allegro_right_arm_home = [-2.0247, -0.8700, -0.0715, -2.1296, 0.6553, 3.1416]
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.another_dexterous_hand_default_dof_pos[:] = tensor_clamp(
                 self.another_dexterous_hand_default_dof_pos,
                 self.a_dexterous_hand_dof_lower_limits,
@@ -378,7 +388,7 @@ class DexterousHandArctic(BaseTask):
             self.num_dexterous_hand_dofs, dtype=torch.float, device=self.device
         )
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.dexterous_hand_default_dof_pos[:] = tensor_clamp(
                 self.dexterous_hand_default_dof_pos,
                 self.dexterous_hand_dof_lower_limits,
@@ -476,14 +486,7 @@ class DexterousHandArctic(BaseTask):
             (self.num_envs, self.object_seq_len * 3), dtype=torch.float, device=self.device
         )
         
-        if self.used_hand_type == "shadow":
-            self.another_hand_base_rigid_body_index = self.gym.find_actor_rigid_body_index(
-                self.envs[0], self.another_hand_indices[0], "wrist", gymapi.DOMAIN_ENV
-            )
-            self.hand_base_rigid_body_index = self.gym.find_actor_rigid_body_index(
-                self.envs[0], self.hand_indices[0], "wrist", gymapi.DOMAIN_ENV
-            )
-        elif self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.another_hand_base_rigid_body_index = self.gym.find_actor_rigid_body_index(
                 self.envs[0], self.another_hand_actor_handles[0], self.hand_base_name, gymapi.DOMAIN_ENV
             )
@@ -508,7 +511,7 @@ class DexterousHandArctic(BaseTask):
         print("another_hand_base_rigid_body_index: ", self.another_hand_base_rigid_body_index)
         if self.hand_base_rigid_body_index < 0 or self.another_hand_base_rigid_body_index < 0:
             raise RuntimeError("Could not resolve one or both hand base rigid bodies")
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.right_allegro_wrist_index = self.gym.find_actor_rigid_body_index(
                 self.envs[0],
                 self.hand_actor_handles[0],
@@ -525,18 +528,18 @@ class DexterousHandArctic(BaseTask):
                 self.right_allegro_wrist_index < 0
                 or self.left_allegro_wrist_index < 0
             ):
-                raise RuntimeError("Could not resolve Allegro wrist rigid bodies")
+                raise RuntimeError("Could not resolve xArm hand wrist rigid bodies")
         self.hand_base_jacobian_index = (
             self.hand_base_asset_index - 1
-            if self.used_hand_type == "allegro"
+            if self.is_xarm_hand
             else self.hand_base_rigid_body_index - 1
         )
         self.right_hand_state_index = (
-            self.hand_base_rigid_body_index if self.used_hand_type == "allegro" else 6
+            self.hand_base_rigid_body_index if self.is_xarm_hand else 6
         )
         self.left_hand_state_index = (
             self.another_hand_base_rigid_body_index
-            if self.used_hand_type == "allegro"
+            if self.is_xarm_hand
             else 6 + self.num_dexterous_hand_bodies
         )
 
@@ -664,6 +667,19 @@ class DexterousHandArctic(BaseTask):
             arrays[f"{side}_quat"] = rot6d_columns_to_quat(
                 pred_wrist[:, offset + 3 : offset + 9]
             )
+        if self.used_hand_type == "shadow":
+            # Shadow priors predict the PALM pose (the retarget-GT/embodiment-
+            # token frame), but the tracker follows the URDF "wrist" body one
+            # WRJ1 joint below it (origin 0 0 0.034, no rpy). Convert assuming
+            # WRJ1 = 0: wrist = palm shifted -3.4cm along the palm z axis, same
+            # orientation. With a bent WRJ1 the realized palm departs from the
+            # prediction by that joint's rotation — accepted prior slack.
+            for side in ("left", "right"):
+                rot = Rotation.from_quat(arrays[f"{side}_quat"].astype(np.float64))
+                arrays[f"{side}_pos"] = (
+                    arrays[f"{side}_pos"].astype(np.float64)
+                    + rot.apply([0.0, 0.0, -0.034])
+                ).astype(np.float32)
 
         # The raw file carries no object poses; recover the world frame from
         # the object trajectory the prediction was canonicalised with.
@@ -676,12 +692,20 @@ class DexterousHandArctic(BaseTask):
         # asset folder name (s_04_01 -> "_04_01"), so its exports carry a
         # double underscore: box__04_01_retarget_wristcontact_gt.npz. Accept
         # the plain single-underscore form too for hand-named files.
-        gt_dir = os.path.join(repo, "results/retarget_gt", object_name)
+        # The object track is robot-independent (verified identical across the
+        # allegro/shadow retargets), so either robot's GT recovers the frame;
+        # the shadow dir covers shadow-only trajectories.
+        gt_dirs = [os.path.join(repo, "results/retarget_gt", object_name)]
+        if self.used_hand_type == "shadow":
+            gt_dirs.insert(
+                0, os.path.join(repo, "results/retarget_gt_shadow", object_name)
+            )
         retarget_gt_candidates = [
             os.path.join(
                 gt_dir,
                 f"{object_name}_{sep}{self.traj_index}_retarget_wristcontact_gt.npz",
             )
+            for gt_dir in gt_dirs
             for sep in ("_", "")
         ]
         legacy_condition_path = os.path.join(
@@ -724,8 +748,8 @@ class DexterousHandArctic(BaseTask):
 
     def _replace_wrist_trajectory(self, prediction_path):
         """Replace ARCTIC wrist targets with direct prediction poses."""
-        if self.used_hand_type != "allegro":
-            raise ValueError("--wrist_pred_path is supported only for the Allegro task")
+        if not self.is_xarm_hand:
+            raise ValueError("--wrist_pred_path is supported only for xArm hand tasks")
         if len(self.seq_list) != 1:
             raise ValueError(
                 "A single wrist prediction cannot be mapped safely to multiple "
@@ -1029,27 +1053,21 @@ class DexterousHandArctic(BaseTask):
             "left": (self.dexterous_left_hand_pos, self.dexterous_left_hand_rot),
             "right": (self.dexterous_right_hand_pos, self.dexterous_right_hand_rot),
         }
+        # Fingertip probe order MUST match hand_fingertip_names (= the column
+        # order of the contact flags gathered below): allegro tips are
+        # [ff, mf, rf, th], shadow adds the little finger as [ff, lf, mf, rf, th].
+        finger_order = (
+            ["ff", "lf", "mf", "rf", "th"]
+            if self.used_hand_type == "shadow"
+            else ["ff", "mf", "rf", "th"]
+        )
         probes = {
-            "left": torch.stack(
-                [
-                    self.left_hand_ff_pos,
-                    self.left_hand_mf_pos,
-                    self.left_hand_rf_pos,
-                    self.left_hand_th_pos,
-                    self.dexterous_left_hand_pos,
-                ],
+            side: torch.stack(
+                [getattr(self, f"{side}_hand_{finger}_pos") for finger in finger_order]
+                + [palms[side][0]],
                 dim=1,
-            ),
-            "right": torch.stack(
-                [
-                    self.right_hand_ff_pos,
-                    self.right_hand_mf_pos,
-                    self.right_hand_rf_pos,
-                    self.right_hand_th_pos,
-                    self.dexterous_right_hand_pos,
-                ],
-                dim=1,
-            ),
+            )
+            for side in ("left", "right")
         }
 
         coverage_total = torch.zeros(num_envs, device=self.device)
@@ -1093,7 +1111,7 @@ class DexterousHandArctic(BaseTask):
             self.contact_summary_obs[:, hand_index * 4 + 3] = valid.float()
 
             # Coverage: each target point rewarded for proximity to the nearest
-            # probe (four fingertips + palm).
+            # probe (fingertips + palm).
             probe_delta = torch.cdist(hand_world, probes[side])
             nearest = probe_delta.min(dim=-1).values
             coverage = (
@@ -1103,7 +1121,7 @@ class DexterousHandArctic(BaseTask):
 
             # Penalty: fingertip in contact while far from the target region,
             # or any fingertip contact on frames with no predicted contact.
-            tips = probes[side][:, :4]
+            tips = probes[side][:, : len(finger_order)]
             flags = self.all_contact[:, self._contact_fingertip_idx[side]]
             tip_delta = torch.cdist(tips, hand_world)
             tip_delta = torch.where(
@@ -1227,11 +1245,18 @@ class DexterousHandArctic(BaseTask):
         asset_root = "../assets"
 
         if self.used_hand_type == "shadow":
-            dexterous_hand_asset_file = "urdf/shadow_hand_description/ur10e_shadowhand_right_digital_twin.urdf"
-            dexterous_hand_another_asset_file = "urdf/shadow_hand_description/ur10e_shadowhand_left_digital_twin.urdf"
-            self.hand_fingertip_index = [12, 17, 21, 25, 30]
+            dexterous_hand_asset_file = "urdf/xarm6_shadow/xarm6/xarm6_shadow_right.urdf"
+            dexterous_hand_another_asset_file = "urdf/xarm6_shadow/xarm6/xarm6_shadow_left.urdf"
+            self.hand_base_name = "wrist"
+            self.hand_fingertip_names = [
+                "ffdistal",
+                "lfdistal",
+                "mfdistal",
+                "rfdistal",
+                "thdistal",
+            ]
             self.hand_fingertip_offset = 0.02
-            self.hand_base_offset = 0.36
+            self.hand_base_offset = 0.0
 
         elif self.used_hand_type == "allegro":
             dexterous_hand_asset_file = "urdf/xarm6_allegro/xarm6/xarm6_allegro_right.urdf"
@@ -1270,7 +1295,9 @@ class DexterousHandArctic(BaseTask):
         asset_options = gymapi.AssetOptions()
         asset_options.flip_visual_attachments = False
         asset_options.fix_base_link = True
-        asset_options.collapse_fixed_joints = self.used_hand_type != "allegro"
+        # Keep the fixed wrist and flange links so the named xArm Jacobian
+        # target remains available for wrist tracking.
+        asset_options.collapse_fixed_joints = not self.is_xarm_hand
         asset_options.disable_gravity = True
         asset_options.thickness = 0.001
         asset_options.angular_damping = 0.01
@@ -1291,22 +1318,26 @@ class DexterousHandArctic(BaseTask):
         self.num_dexterous_hand_actuators = self.gym.get_asset_dof_count(dexterous_hand_asset)
         self.num_dexterous_hand_tendons = self.gym.get_asset_tendon_count(dexterous_hand_asset)
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             body_names = self.gym.get_asset_rigid_body_names(dexterous_hand_asset)
             dof_names = self.gym.get_asset_dof_names(dexterous_hand_asset)
             another_body_names = self.gym.get_asset_rigid_body_names(dexterous_hand_another_asset)
             another_dof_names = self.gym.get_asset_dof_names(dexterous_hand_another_asset)
-            print("xArm+Allegro right body names:", body_names)
-            print("xArm+Allegro right DOF names:", dof_names)
+            print(f"xArm+{self.used_hand_type} right body names:", body_names)
+            print(f"xArm+{self.used_hand_type} right DOF names:", dof_names)
             if body_names != another_body_names or dof_names != another_dof_names:
-                raise RuntimeError("Left/right xArm+Allegro assets have different body or DOF layouts")
+                raise RuntimeError("Left/right xArm hand assets have different body or DOF layouts")
             body_dict = self.gym.get_asset_rigid_body_dict(dexterous_hand_asset)
-            if self.num_dexterous_hand_dofs != 22:
-                raise RuntimeError("Expected xArm6+Allegro to have 22 DOFs")
+            expected_dofs = 22 if self.used_hand_type == "allegro" else 30
+            if self.num_dexterous_hand_dofs != expected_dofs:
+                raise RuntimeError(
+                    f"Expected xArm6+{self.used_hand_type} to have "
+                    f"{expected_dofs} DOFs, got {self.num_dexterous_hand_dofs}"
+                )
             required_names = [self.hand_base_name] + self.hand_fingertip_names + self.contact_sensor_names
             missing_names = [name for name in required_names if name not in body_dict]
             if missing_names:
-                raise RuntimeError("Missing xArm+Allegro rigid bodies: {}".format(missing_names))
+                raise RuntimeError("Missing xArm hand rigid bodies: {}".format(missing_names))
             self.hand_base_asset_index = body_dict[self.hand_base_name]
             self.hand_fingertip_index = [body_dict[name] for name in self.hand_fingertip_names]
 
@@ -1346,13 +1377,13 @@ class DexterousHandArctic(BaseTask):
 
             drive_mode = (
                 gymapi.DOF_MODE_POS
-                if self.used_hand_type == "allegro"
+                if self.is_xarm_hand
                 else gymapi.DOF_MODE_NONE
             )
             dexterous_hand_dof_props['driveMode'][i] = drive_mode
             dexterous_hand_another_dof_props['driveMode'][i] = drive_mode
             if i < 6:
-                if self.used_hand_type == "allegro":
+                if self.is_xarm_hand:
                     arm_effort_limits = [50.0, 50.0, 32.0, 32.0, 32.0, 20.0]
                     dexterous_hand_dof_props['stiffness'][i] = 600
                     dexterous_hand_dof_props['effort'][i] = arm_effort_limits[i]
@@ -1466,6 +1497,7 @@ class DexterousHandArctic(BaseTask):
             self.device,
             interpolate_time=self.interpolate_time,
             load_mano_mesh=self.show_mano_skeleton,
+            hand_type=self.used_hand_type,
         )
         self.seq_list, self.texture_list, self.obj_name_seq = self.dl.load_arctic_data(self.arctic_processed_path, self.arctic_raw_data_path)
         if self.wrist_pred_path:
@@ -1638,12 +1670,48 @@ class DexterousHandArctic(BaseTask):
         dexterous_another_hand_start_pose.p = gymapi.Vec3(0.5, 0.95, 0.7)
         dexterous_another_hand_start_pose.r = gymapi.Quat().from_euler_zyx(0, 0, 1.571)
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             dexterous_hand_start_pose.p = gymapi.Vec3(-0.4, 0.40, 0.76)
             dexterous_another_hand_start_pose.p = gymapi.Vec3(0.5, 0.45, 0.76)
             dexterous_another_hand_start_pose.r = gymapi.Quat().from_euler_zyx(
                 0, 0, -1.571
             )
+            # Shadow's tracked wrist link sits a forearm (~21cm) in front of
+            # the xArm flange, whereas Allegro's coincides with it — with the
+            # Allegro base placement the arm works folded up against the
+            # object. Pull both bases back (+y = away from the ARCTIC
+            # workspace at y~-0.15) so the flange extension returns to the
+            # Allegro-tuned range. Override with env cfg 'hand_base_setback'
+            # (meters); larger values risk xarm6 reach limits (~0.70m) when
+            # the palm faces sideways.
+            setback = float(
+                self.cfg["env"].get(
+                    "hand_base_setback",
+                    0.15 if self.used_hand_type == "shadow" else 0.0,
+                )
+            )
+            # Lateral spread: move the right base -x and the left base +x so
+            # the longer Shadow forearms work beside the object instead of
+            # crowding it. Override with env cfg 'hand_base_spread' (meters,
+            # per side).
+            spread = float(
+                self.cfg["env"].get(
+                    "hand_base_spread",
+                    0.05 if self.used_hand_type == "shadow" else 0.0,
+                )
+            )
+            if setback or spread:
+                dexterous_hand_start_pose.p.y += setback
+                dexterous_another_hand_start_pose.p.y += setback
+                dexterous_hand_start_pose.p.x -= spread
+                dexterous_another_hand_start_pose.p.x += spread
+                print(
+                    f"[env] xArm bases for {self.used_hand_type}: setback "
+                    f"{setback:.2f}m, spread {spread:.2f}m -> right "
+                    f"({dexterous_hand_start_pose.p.x:.2f}, {dexterous_hand_start_pose.p.y:.2f}), "
+                    f"left ({dexterous_another_hand_start_pose.p.x:.2f}, "
+                    f"{dexterous_another_hand_start_pose.p.y:.2f})"
+                )
 
         object_start_pose = gymapi.Transform()
         object_start_pose.p = gymapi.Vec3(0, -0.25, 0)
@@ -2005,7 +2073,7 @@ class DexterousHandArctic(BaseTask):
         if any(handle < 0 for handle in all_sensor_handles):
             raise RuntimeError("Could not resolve one or more contact rigid-body indices")
 
-        if self.used_hand_type == "allegro":
+        if self.is_xarm_hand:
             self.right_fingertip_indices = [
                 self.gym.find_actor_rigid_body_index(
                     env_ptr, dexterous_hand_actor, name, gymapi.DOMAIN_ENV
@@ -2019,7 +2087,12 @@ class DexterousHandArctic(BaseTask):
                 for name in self.hand_fingertip_names
             ]
             if any(index < 0 for index in self.right_fingertip_indices + self.left_fingertip_indices):
-                raise RuntimeError("Could not resolve xArm+Allegro fingertip indices")
+                raise RuntimeError("Could not resolve xArm hand fingertip indices")
+            if self.used_hand_type == "shadow":
+                # The Shadow observation path historically consumes the right
+                # actor's environment-domain indices and offsets them by one
+                # complete actor body layout for the left hand.
+                self.hand_fingertip_index = self.right_fingertip_indices
 
         self.sensor_handle_indices = to_torch(sensor_handles, dtype=torch.int64, device=self.device)
         self.another_sensor_handle_indices = to_torch(another_sensor_handles, dtype=torch.int64, device=self.device)
@@ -3013,7 +3086,7 @@ class DexterousHandArctic(BaseTask):
         self.gym.refresh_rigid_body_state_tensor(self.sim)
         if (
             self.test_wrist_tracking
-            and self.used_hand_type == "allegro"
+            and self.is_xarm_hand
             and self.align_xarm_bases_to_wrist
             and not self.xarm_bases_aligned
         ):

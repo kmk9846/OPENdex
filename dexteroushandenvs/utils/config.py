@@ -473,6 +473,27 @@ def get_args(benchmark=False, use_rlg_config=False):
             "help": "Pre-exported direct wrist trajectory for DexterousHandArctic",
         },
         {
+            "name": "--hand_base_setback",
+            "type": float,
+            "default": None,
+            "help": "Pull both xArm bases back (+y, meters) from the object "
+                    "workspace; default 0.15 for shadow (longer forearm), 0 otherwise",
+        },
+        {
+            "name": "--hand_base_spread",
+            "type": float,
+            "default": None,
+            "help": "Widen the xArm bases laterally (meters per side, right -x / "
+                    "left +x); default 0.05 for shadow, 0 otherwise",
+        },
+        {
+            "name": "--no_contact_target",
+            "action": "store_true",
+            "default": False,
+            "help": "ablation: ignore pred_contact (no contact obs channels, "
+                    "no coverage/penalty reward)",
+        },
+        {
             "name": "--retarget_npz",
             "type": str,
             "default": "",

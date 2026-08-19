@@ -36,8 +36,19 @@ from ``start_step=30``, so frame ``t`` corresponds to raw ARCTIC frame
 
     retarget_index(t) = 4 * (30 + t/2) = 120 + 2 t          (exact integers)
 
+Multi-embodiment (2026-08-15): ``--robot shadow`` exports the same GT from the
+Shadow retargets under ``assets/retarget/shadow/`` into
+``results/retarget_gt_shadow/``. Shadow FK was pinned against the retarget
+``robot_keypoints`` (0.0mm at every link): base pose = ``forearm`` (wxyz quat,
+same as Allegro), 24 joint columns in URDF document order (WRJ2, WRJ1,
+FFJ4..1, MFJ4..1, RFJ4..1, LFJ5..1, THJ5..1); ``wrist_cano`` is the ``palm``
+link pose, matching the embodiment-token frame. Trajectory keys are aligned to
+the Allegro folder convention per object (mixed ``s_XX``/``sXX`` legacy), so
+holdout names match across robots in the multi-robot trainer.
+
 Run (objdex env):
     python export_retarget_wristcontact_gt.py --object all
+    python export_retarget_wristcontact_gt.py --object all --robot shadow
 """
 
 from __future__ import annotations
@@ -88,6 +99,29 @@ CONTACT_LINK_SELECTOR = (
     lambda name: name == "base_link"
     or (name.startswith("link_") and name.endswith((".0", ".0_tip")))
 )
+
+ROBOTS = {
+    "allegro": {
+        "left_urdf": LEFT_URDF,
+        "right_urdf": RIGHT_URDF,
+        "dof": 16,
+        "assets_root": REPO / "assets/retarget/allegro",
+        "output_root": REPO / "dexteroushandenvs/results/retarget_gt",
+    },
+    "shadow": {
+        "left_urdf": REPO / "assets/urdf/shadow_hand/shadow_hand_left.urdf",
+        "right_urdf": REPO / "assets/urdf/shadow_hand/shadow_hand_right.urdf",
+        "dof": 24,
+        # Pinned by FK-vs-robot_keypoints probe (0.0mm): base = forearm pose,
+        # joints in URDF document order. Hand surface = palm subtree; the
+        # wrist target is the palm link, matching the embodiment-token frame.
+        "root_link": "forearm",
+        "wrist_link": "palm",
+        "surface_root": "palm",
+        "assets_root": REPO / "assets/retarget/shadow",
+        "output_root": REPO / "dexteroushandenvs/results/retarget_gt_shadow",
+    },
+}
 
 
 def wxyz_to_xyzw(quaternion: np.ndarray) -> np.ndarray:
@@ -147,6 +181,106 @@ class AllegroFK:
         return poses
 
 
+class GenericHandFK:
+    """Vectorised FK below ``root_link``; joint columns in URDF document order.
+
+    The document-order convention was verified against the Shadow retargets:
+    with base = forearm every ``robot_keypoints`` entry coincides with a link
+    origin to 0.0mm, which pins base frame, quat convention and column order
+    simultaneously.
+    """
+
+    def __init__(self, urdf_path: Path, root_link: str, dof: int):
+        root = ET.parse(urdf_path).getroot()
+        order = [
+            joint.get("name")
+            for joint in root.findall("joint")
+            if joint.get("type") == "revolute"
+        ]
+        if len(order) != dof:
+            raise ValueError(
+                f"{urdf_path.name}: {len(order)} revolute joints, expected {dof}"
+            )
+        column = {name: index for index, name in enumerate(order)}
+        children: dict[str, list] = {}
+        for joint in root.findall("joint"):
+            joint_type = joint.get("type")
+            if joint_type not in ("fixed", "revolute"):
+                continue
+            axis = None
+            index = None
+            if joint_type == "revolute":
+                axis = np.fromstring(
+                    joint.find("axis").get("xyz"), sep=" ", dtype=np.float64
+                )
+                index = column[joint.get("name")]
+            children.setdefault(joint.find("parent").get("link"), []).append(
+                (joint.find("child").get("link"), origin_matrix(joint.find("origin")), axis, index)
+            )
+        self.edges = []
+        queue = [root_link]
+        while queue:
+            parent = queue.pop(0)
+            for child, origin, axis, index in children.get(parent, []):
+                self.edges.append((parent, child, origin, axis, index))
+                queue.append(child)
+        if not self.edges:
+            raise RuntimeError(f"No subtree below {root_link!r} in {urdf_path}")
+        self.root_link = root_link
+
+    def link_poses(
+        self, base_pose_mats: np.ndarray, joints: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        poses = {self.root_link: base_pose_mats}
+        for parent, child, origin, axis, index in self.edges:
+            local = poses[parent] @ origin
+            if axis is not None:
+                spin = np.zeros((len(joints), 4, 4))
+                spin[:, 3, 3] = 1.0
+                spin[:, :3, :3] = Rotation.from_rotvec(
+                    joints[:, index, None] * axis[None]
+                ).as_matrix()
+                local = local @ spin
+            poses[child] = local
+        return poses
+
+
+def descendant_links(urdf_path: Path, root_link: str) -> set:
+    """All links at or below ``root_link`` (for the hand-surface selector)."""
+    root = ET.parse(urdf_path).getroot()
+    children: dict[str, list] = {}
+    for joint in root.findall("joint"):
+        children.setdefault(joint.find("parent").get("link"), []).append(
+            joint.find("child").get("link")
+        )
+    result, queue = {root_link}, [root_link]
+    while queue:
+        for child in children.get(queue.pop(0), []):
+            if child not in result:
+                result.add(child)
+                queue.append(child)
+    return result
+
+
+def legacy_traj_key(traj_raw: str, object_name: str) -> str:
+    """Align a folder-derived trajectory id to the Allegro naming convention.
+
+    The historical assets used ``s_XX_XX`` folders for some objects (box,
+    ketchup, waffleiron) and ``sXX_XX`` for others, and the GT filenames (and
+    thus every trainer/holdout key) inherited that mix. Shadow folders are
+    uniformly ``s_XX_XX``, so its ids are renamed to whatever the Allegro
+    folder for the same object uses; without an Allegro reference the raw id
+    passes through.
+    """
+    allegro_object = ROBOTS["allegro"]["assets_root"] / object_name
+    if not allegro_object.is_dir():
+        return traj_raw
+    uses_underscore = any(
+        folder.name.startswith("s_") for folder in allegro_object.iterdir()
+    )
+    return ("_" if uses_underscore else "") + traj_raw.lstrip("_")
+
+
 def hand_key(data: "np.lib.npyio.NpzFile", stem: str, side: str) -> str:
     """Support both per-hand ('robot_pos') and suffixed ('robot_pos_left') files."""
     if f"{stem}_{side}" in data.files:
@@ -156,7 +290,7 @@ def hand_key(data: "np.lib.npyio.NpzFile", stem: str, side: str) -> str:
     raise KeyError(f"{stem}[_{side}] missing; available: {sorted(data.files)}")
 
 
-def load_hand(npz_path: Path, side: str, indices: np.ndarray):
+def load_hand(npz_path: Path, side: str, indices: np.ndarray, dof: int = 16):
     with np.load(npz_path, allow_pickle=False) as data:
         position = np.asarray(
             data[hand_key(data, "robot_pos", side)], dtype=np.float64
@@ -176,8 +310,8 @@ def load_hand(npz_path: Path, side: str, indices: np.ndarray):
             axis=1,
         )
         object_joint = np.asarray(data["object_joint"], dtype=np.float64)[indices]
-    if joints.shape[1] != 16:
-        raise ValueError(f"{side} robot_joints has {joints.shape[1]} DOFs, expected 16")
+    if joints.shape[1] != dof:
+        raise ValueError(f"{side} robot_joints has {joints.shape[1]} DOFs, expected {dof}")
     base_mats = np.zeros((len(indices), 4, 4))
     base_mats[:, 3, 3] = 1.0
     base_mats[:, :3, :3] = Rotation.from_quat(quaternion).as_matrix()
@@ -237,14 +371,19 @@ def export_trajectory(
     object_name: str,
     traj: str,
     output_dir: Path,
-    fks: dict[str, AllegroFK],
+    fks: dict,
     hand_samples: dict,
     object_samples,
     hinge: dict,
     mesh_centroid: np.ndarray,
     mesh_scale: float,
+    robot: dict,
+    traj_key: str | None = None,
 ) -> dict:
-    left_file, right_file = resolve_retarget_files("auto", object_name, traj)
+    traj_key = traj if traj_key is None else traj_key
+    left_file, right_file = resolve_retarget_files(
+        "auto", object_name, traj, assets_root=str(robot["assets_root"])
+    )
     indices = RETARGET_UPSAMPLE * RAW_OFFSET + np.arange(T) * RETARGET_STRIDE
     with np.load(right_file) as probe:
         frames = probe[hand_key(probe, "robot_pos", "right")].shape[0]
@@ -256,7 +395,7 @@ def export_trajectory(
     wrist_mats: dict[str, np.ndarray] = {}
     for side, npz_path in (("left", left_file), ("right", right_file)):
         base_mats, joints, keypoints, object_pose, object_joint = load_hand(
-            npz_path, side, indices
+            npz_path, side, indices, robot["dof"]
         )
         link_poses = fks[side].link_poses(base_mats, joints)
         samples = hand_samples[side]
@@ -269,8 +408,13 @@ def export_trajectory(
                 + pose[:, None, :3, 3]
             )
         hand_world[side] = world
-        wrist = base_mats.copy()
-        wrist[:, :3, 3] += np.einsum("fij,j->fi", base_mats[:, :3, :3], WRIST_OFFSET)
+        if "wrist_link" in robot:
+            # Articulated wrist chain (Shadow WRJ1/2): the target frame is the
+            # FK pose of the wrist link, matching the embodiment-token frame.
+            wrist = link_poses[robot["wrist_link"]].copy()
+        else:
+            wrist = base_mats.copy()
+            wrist[:, :3, 3] += np.einsum("fij,j->fi", base_mats[:, :3, :3], WRIST_OFFSET)
         wrist_mats[side] = wrist
         report[f"fk_vs_keypoints_{side}"] = keypoint_report(link_poses, keypoints)
 
@@ -313,7 +457,7 @@ def export_trajectory(
     if not valid.all() or np.any(contact < 0):
         raise ValueError(f"{traj}: non-finite frames or negative distances")
 
-    output = output_dir / f"{object_name}_{traj}_retarget_wristcontact_gt.npz"
+    output = output_dir / f"{object_name}_{traj_key}_retarget_wristcontact_gt.npz"
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         output,
@@ -338,14 +482,15 @@ def export_object(
     object_name: str,
     traj_index: str,
     output_root: Path,
-    fks: dict[str, AllegroFK],
+    fks: dict,
     hand_samples: dict,
     mesh_dict: dict,
+    robot: dict,
 ) -> int:
     """Export every requested trajectory of one object; returns the count."""
     urdf = object_urdf(object_name)
     trajectories = (
-        available_trajectories(REPO / "assets", object_name)
+        available_trajectories(robot["assets_root"], object_name)
         if traj_index == "all"
         else [traj_index]
     )
@@ -359,8 +504,9 @@ def export_object(
 
     # Anchor against the microwave 04_01 rollout artifacts when they exist:
     # identical object sampling guarantees contact compatibility with them.
+    # (Allegro only — the anchors were produced with the Allegro rollout.)
     rollout_points = ROLLOUT_DIR / "points_04_01.npy"
-    if object_name == "microwave" and rollout_points.is_file():
+    if robot.get("name") == "allegro" and object_name == "microwave" and rollout_points.is_file():
         if not np.allclose(object_samples.points, np.load(rollout_points), atol=1e-6):
             raise AssertionError("Object surface sampling diverged from the rollout export")
 
@@ -385,11 +531,12 @@ def export_object(
         "trajectories": {},
     }
     for traj in trajectories:
+        traj_key = legacy_traj_key(traj, object_name)
         entry = export_trajectory(
             object_name, traj, output_dir, fks, hand_samples, object_samples,
-            hinge, mesh_centroid, mesh_scale,
+            hinge, mesh_centroid, mesh_scale, robot, traj_key,
         )
-        report["trajectories"][traj] = entry
+        report["trajectories"][traj_key] = entry
         fk_max = max(
             entry["fk_vs_keypoints_left"]["max_m"],
             entry["fk_vs_keypoints_right"]["max_m"],
@@ -411,13 +558,17 @@ def main() -> None:
         help="'all' exports every assets/<object>/ folder that has retargets",
     )
     parser.add_argument("--traj_index", default="all", help="'all' or e.g. 04_01")
+    parser.add_argument("--robot", default="allegro", choices=sorted(ROBOTS))
     parser.add_argument(
-        "--output_dir", type=Path, default=REPO / "dexteroushandenvs/results/retarget_gt"
+        "--output_dir", type=Path, default=None,
+        help="defaults to the robot's output root (retarget_gt[_<robot>])",
     )
     args = parser.parse_args()
+    robot = dict(ROBOTS[args.robot], name=args.robot)
+    output_root = args.output_dir or robot["output_root"]
 
     objects = (
-        available_objects(REPO / "assets")
+        available_objects(robot["assets_root"])
         if args.object == "all"
         else [args.object]
     )
@@ -425,18 +576,33 @@ def main() -> None:
         parser.error("--traj_index must be 'all' when --object is 'all'")
 
     # Hand geometry is object-independent: sample once, reuse for every object.
-    fks = {"left": AllegroFK(LEFT_URDF), "right": AllegroFK(RIGHT_URDF)}
+    if args.robot == "allegro":
+        fks = {"left": AllegroFK(robot["left_urdf"]), "right": AllegroFK(robot["right_urdf"])}
+        selectors = {side: CONTACT_LINK_SELECTOR for side in ("left", "right")}
+    else:
+        fks = {
+            side: GenericHandFK(robot[f"{side}_urdf"], robot["root_link"], robot["dof"])
+            for side in ("left", "right")
+        }
+        selectors = {
+            side: (
+                lambda name, links=descendant_links(
+                    robot[f"{side}_urdf"], robot["surface_root"]
+                ): name in links
+            )
+            for side in ("left", "right")
+        }
     hand_samples = {
         side: sample_collision_meshes(
-            load_collision_meshes(urdf, CONTACT_LINK_SELECTOR),
+            load_collision_meshes(robot[f"{side}_urdf"], selectors[side]),
             HAND_SURFACE_POINTS,
             minimum=32,
             seed=HAND_SAMPLE_SEED,
         )
-        for side, urdf in (("left", LEFT_URDF), ("right", RIGHT_URDF))
+        for side in ("left", "right")
     }
     meta_path = ROLLOUT_DIR / "meta_common.json"
-    if meta_path.is_file():
+    if args.robot == "allegro" and meta_path.is_file():
         meta = json.loads(meta_path.read_text())
         for side in ("left", "right"):
             if hand_samples[side].allocations != meta["contact"][f"{side}_allocations"]:
@@ -446,11 +612,12 @@ def main() -> None:
     total = 0
     for object_name in objects:
         total += export_object(
-            object_name, args.traj_index, args.output_dir, fks, hand_samples, mesh_dict
+            object_name, args.traj_index, output_root, fks, hand_samples,
+            mesh_dict, robot,
         )
     print(
         f"Exported {total} trajectories across {len(objects)} object(s) "
-        f"to {args.output_dir}"
+        f"to {output_root}"
     )
 
 

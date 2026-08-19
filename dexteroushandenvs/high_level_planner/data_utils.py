@@ -103,7 +103,7 @@ def quat_mul(a, b):
     return quat
 
 class DataLoader():
-    def __init__(self, gym, sim, used_seq_list, functional, used_sub_seq_list, object_name, device, interpolate_time=1, load_mano_mesh=False) -> None:
+    def __init__(self, gym, sim, used_seq_list, functional, used_sub_seq_list, object_name, device, interpolate_time=1, load_mano_mesh=False, hand_type="allegro") -> None:
         self.seq_list = []
         self.texture_list = []
         self.used_seq_list = used_seq_list
@@ -116,6 +116,7 @@ class DataLoader():
         
         self.interpolate_time = interpolate_time
         self.load_mano_mesh = load_mano_mesh
+        self.hand_type = hand_type
     
     def load_arctic_data(self, arctic_processed_path, arctic_raw_data_path):
         home = os.path.expanduser('~')
@@ -370,19 +371,38 @@ class DataLoader():
                         self.mano_l_quat = quat_mul(self.rot_l_quat, left_transform_quat)
                         self.mano_r_quat = quat_mul(self.rot_r_quat, right_transform_quat)
 
-                        # Convert each MANO frame into the Allegro wrist frame.
-                        # Left wrist: -Z is thumb and -X is palm.
-                        # Right wrist: +Z is thumb and -X is palm.
+                        # Convert each MANO frame into the selected robot wrist
+                        # tracking frame. Keep the historical Allegro mapping
+                        # for every legacy hand type; Shadow has its own axes.
                         # Left MANO:  +X is thumb, +Y is palm.
                         # Right MANO: +X is thumb, -Y is palm.
-                        left_mano_to_robot = to_torch(
-                            [0.5, -0.5, -0.5, 0.5], dtype=torch.float, device=self.device
-                        ).repeat((self.mano_l_quat.shape[0], 1))
-                        right_mano_to_robot = to_torch(
-                            [0.5, 0.5, 0.5, 0.5],
-                            dtype=torch.float,
-                            device=self.device,
-                        ).repeat((self.mano_r_quat.shape[0], 1))
+                        if self.hand_type == "shadow":
+                            # Shadow tracking frames observed in the combined
+                            # xArm6 URDFs:
+                            #   left:  +X thumb, +Z back of hand
+                            #   right: -X thumb, +Z back of hand
+                            left_mano_to_robot = to_torch(
+                                [0.70710678, 0.0, 0.0, 0.70710678],
+                                dtype=torch.float,
+                                device=self.device,
+                            ).repeat((self.mano_l_quat.shape[0], 1))
+                            right_mano_to_robot = to_torch(
+                                [0.0, 0.70710678, 0.70710678, 0.0],
+                                dtype=torch.float,
+                                device=self.device,
+                            ).repeat((self.mano_r_quat.shape[0], 1))
+                        else:
+                            # Allegro: left -Z/right +Z is thumb; -X is palm.
+                            left_mano_to_robot = to_torch(
+                                [0.5, -0.5, -0.5, 0.5],
+                                dtype=torch.float,
+                                device=self.device,
+                            ).repeat((self.mano_l_quat.shape[0], 1))
+                            right_mano_to_robot = to_torch(
+                                [0.5, 0.5, 0.5, 0.5],
+                                dtype=torch.float,
+                                device=self.device,
+                            ).repeat((self.mano_r_quat.shape[0], 1))
                         self.rot_l_quat = quat_mul(self.mano_l_quat, left_mano_to_robot)
                         self.rot_r_quat = quat_mul(self.mano_r_quat, right_mano_to_robot)
                         

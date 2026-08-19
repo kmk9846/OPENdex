@@ -13,8 +13,41 @@ Everything is kinematic playback.
 ``--show`` picks what is drawn: ``robot`` (hands + GT triads only, no object),
 ``map`` (object + contact heatmap), ``both`` (default).
 
+``--heatmap-style`` picks how the heatmap is drawn: ``band`` (default; solid
+object mesh with the warm contact band as points on top) or ``cloud`` (the whole
+sampled surface as a colored stipple point cloud drawn over the object mesh;
+pass ``--hide-object`` for a floating cloud with no surface). Cloud stipple
+density comes from ``VIS_CLOUD_SURFACE_VERTICES`` (default 4000; band mode keeps
+its own ``VIS_MAX_SURFACE_VERTICES`` = 30000) and dot size from
+``VIS_POINT_SIZE`` (band default 0.006 m; cloud default is adaptive, 0.8 x the
+cloud's median nearest-neighbour spacing — big chunky stipple dots on any
+object size). Cloud dots are drawn as filled circles —
+camera-facing discs built from ``VIS_DOT_FILL_LINES`` horizontal chords per dot
+(default 9; raise it when dots look big on screen) — and get per-point random
+sizes, many small plus a few chunky like a paper stipple figure, scaled by
+``VIS_STIPPLE_JITTER`` (1 = default variation, 0 = uniform dots).
+
+``--cloud-palette`` colors the cloud: ``contact`` (default; contact region red,
+fading to blue at the band edge, every non-contact dot blue; override the three
+colors with ``VIS_CLOUD_HI_RGB`` / ``VIS_CLOUD_LO_RGB`` / ``VIS_CLOUD_BASE_RGB``,
+each "r,g,b" in 0..1 — e.g. BASE "0,0,0" for a black stipple) or ``warm`` (the
+same warm ramp band mode uses, converging to the object base color).
+
+Constellation links between cloud dots are OFF by default (pure dot stipple).
+Set ``VIS_CLOUD_LINKS=1`` to link every dot to its nearest neighbour (reach
+2.5 x the median dot spacing) or set ``VIS_CLOUD_LINK_RADIUS`` (metres) to
+pick the reach yourself; ``VIS_CLOUD_LINK_FRACTION`` (default 0.3) adds that
+share of second-nearest links on top, and links draw thick with
+``VIS_CLOUD_LINK_WIDTH`` (bundle radius in metres, default 0.10 x spacing).
+
 ``--wrist_axes`` draws the GT wrist triads as thick axes instead of the default
 1-pixel lines, with the same knobs as ``visualize_human.py``.
+
+``--white_bg`` is for figure captures: Isaac Gym exposes no viewer background
+colour, so it parks a large white board behind the subject (facing the camera)
+and drops the grey ground grid — same trick as ``visualize_human.py``. The board
+renders pure white from the default viewpoint; after orbiting the camera it can
+shade to grey, which ``--bg_ambient 0.8`` fixes.
 
 Run (objdex env, after training):
     python tasks/visualize_wrist_retarget.py --run retarget_all --object microwave --traj 04_01
@@ -40,9 +73,11 @@ from rollout_data_utils import (  # noqa: E402
     hinge_child_pose,
     load_collision_meshes,
     object_points_world,
+    origin_matrix,
     parse_revolute_joint,
     sample_collision_meshes,
 )
+import xml.etree.ElementTree as ET  # noqa: E402
 
 OUT_ROOT = REPO / "results/wrist_retarget"
 GT_DIR = REPO / "results/retarget_gt"
@@ -59,9 +94,50 @@ CONTROL_DT = 1.0 / 60.0
 BASE_TO_WRIST = np.eye(4)
 BASE_TO_WRIST[2, 3] = -0.095
 IDENTITY_POSE = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+SHADOW_ROOT = ASSETS_ROOT / "urdf/shadow_hand"
+
+
+def fixed_chain_transform(urdf_path: Path, target_link: str) -> np.ndarray:
+    """URDF-root -> target link transform with every joint at zero.
+
+    Used to place the Shadow hand: the prediction is the palm pose (the
+    embodiment-token / GT frame), the actor root is the URDF root link, and
+    the viewer keeps all DOFs at zero, so root = palm @ inv(this)."""
+    root = ET.parse(urdf_path).getroot()
+    by_child = {j.find("child").get("link"): j for j in root.findall("joint")}
+    chain = []
+    link = target_link
+    while link in by_child:
+        chain.append(by_child[link])
+        link = by_child[link].find("parent").get("link")
+    transform = np.eye(4)
+    for joint in reversed(chain):
+        transform = transform @ origin_matrix(joint.find("origin"))
+    return transform
+
+
+ROBOT_VIS = {
+    "allegro": {
+        "gt_dir": REPO / "results/retarget_gt",
+        "hand_root": ALLEGRO_ROOT,
+        "urdfs": ALLEGRO_URDFS,
+        "dofs": 16,
+        "base_to_wrist": lambda side: BASE_TO_WRIST,
+    },
+    "shadow": {
+        "gt_dir": REPO / "results/retarget_gt_shadow",
+        "hand_root": SHADOW_ROOT,
+        "urdfs": {"right": "shadow_hand_right.urdf", "left": "shadow_hand_left.urdf"},
+        "dofs": 24,
+        "base_to_wrist": lambda side: fixed_chain_transform(
+            SHADOW_ROOT / f"shadow_hand_{side}.urdf", "palm"
+        ),
+    },
+}
 # 논문 피규어용 색: 비접촉 = 물체 기본색(살구색). 접촉으로 갈수록 따뜻한
 # 적색. heatmap_colors 끝색과 물체색을 동일하게 둬 밴드가 물체로 매끄럽게 수렴한다.
-NO_CONTACT_RGB = (0.97, 0.84, 0.57)  
+NO_CONTACT_RGB = (0.816, 0.886, 0.898)  # #D0E2E5 페일 아쿠아
+
 
 
 def parse_options() -> argparse.Namespace:
@@ -69,6 +145,12 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("--run", default="mw_retarget_all")
     parser.add_argument("--object", default="microwave")
     parser.add_argument("--traj", default="04_01")
+    parser.add_argument(
+        "--robot", choices=sorted(ROBOT_VIS), default="allegro",
+        help="which embodiment's prediction to show: picks the hand URDFs, the "
+             "GT root (retarget_gt[_shadow]) and the pred_<robot>_* files that "
+             "multi-robot runs write",
+    )
     parser.add_argument(
         "--object-urdf", type=Path, default=None,
         help="object URDF to draw, sample and articulate; default: "
@@ -85,12 +167,30 @@ def parse_options() -> argparse.Namespace:
         default="both",
         help="robot = hands (+GT triads) only (no object), map = object + heatmap, both = all",
     )
+    parser.add_argument(
+        "--heatmap-style",
+        choices=("band", "cloud"),
+        default="band",
+        help="band = solid object mesh + contact-band points (default); cloud = the whole "
+             "sampled surface as a colored point cloud (object mesh is not drawn)",
+    )
+    parser.add_argument(
+        "--cloud-palette",
+        choices=("contact", "warm"),
+        default="contact",
+        help="cloud only: contact = red contact region fading to blue non-contact dots; "
+             "warm = the same warm ramp band mode uses",
+    )
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument(
         "--frames", type=int, default=0, help="exit after N frames (0 = loop forever)"
     )
     parser.add_argument("--hide-gt", action="store_true", help="hide GT wrist triads")
     parser.add_argument("--hide-heatmap", action="store_true")
+    parser.add_argument(
+        "--hide-object", action="store_true",
+        help="hide the object mesh actor (e.g. a floating point cloud with no surface)",
+    )
     parser.add_argument(
         "--wrist_axes", action="store_true",
         help="draw the GT wrist triads thick (default is a 1px line per axis)",
@@ -107,6 +207,25 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument(
         "--axis_lines", type=int, default=12,
         help="parallel lines per axis ring; only used with --wrist_axes",
+    )
+    parser.add_argument(
+        "--white_bg", action="store_true",
+        help="stand a large white board behind the scene (and drop the grey "
+             "ground grid) so screen captures come out on a white background",
+    )
+    parser.add_argument(
+        "--bg_dist", type=float, default=1.5,
+        help="with --white_bg, board distance behind the camera target (m)",
+    )
+    parser.add_argument(
+        "--bg_size", type=float, default=8.0,
+        help="with --white_bg, board side length (m)",
+    )
+    parser.add_argument(
+        "--bg_ambient", type=float, default=0.0,
+        help="with --white_bg, raise the ambient light to this level (0..1). "
+             "The board is already pure white from the default viewpoint, so "
+             "only set this (e.g. 0.8) if it shades grey after moving the camera",
     )
     options = parser.parse_args()
     if not 0 <= options.start_frame < T:
@@ -213,9 +332,130 @@ def heatmap_colors(distances: np.ndarray, max_distance: float, gamma: float) -> 
     ).astype(np.float32)
 
 
+def parse_rgb_env(name: str, default: tuple) -> np.ndarray:
+    raw = os.environ.get(name)
+    if not raw:
+        return np.array(default, dtype=np.float32)
+    try:
+        values = [float(v) for v in raw.split(",")]
+    except ValueError as error:
+        raise ValueError(f'{name} must be "r,g,b" (got {raw!r})') from error
+    if len(values) != 3:
+        raise ValueError(f'{name} must be "r,g,b" (got {raw!r})')
+    return np.array(values, dtype=np.float32)
+
+
+def contact_cloud_colors(
+    distances: np.ndarray, max_distance: float, gamma: float
+) -> np.ndarray:
+    # 스티플 point cloud용 색: 접촉 확률 p = 1 - (d/max)^gamma. p 높음(접촉) = 빨강,
+    # 낮음(밴드 가장자리) = 파랑으로 페이드, 밴드 밖 비접촉 점 = 파랑(베이스).
+    # 베이스와 lo가 같은 파랑이라 밴드 경계에 이음새가 없다. 검정 스티플로 돌리려면
+    # VIS_CLOUD_BASE_RGB="0,0,0".
+    base = parse_rgb_env("VIS_CLOUD_BASE_RGB", (0.15, 0.30, 0.90))
+    hi = parse_rgb_env("VIS_CLOUD_HI_RGB", (0.90, 0.12, 0.12))
+    lo = parse_rgb_env("VIS_CLOUD_LO_RGB", (0.15, 0.30, 0.90))
+    normalized = np.clip(distances / max_distance, 0.0, 1.0)
+    prob = 1.0 - np.power(normalized, gamma)
+    colors = prob[:, None] * hi[None, :] + (1.0 - prob)[:, None] * lo[None, :]
+    colors[normalized >= 1.0] = base
+    return colors.astype(np.float32)
+
+
+def median_nn_spacing(points: np.ndarray) -> float:
+    """점 구름의 중앙값 최근접 이웃 간격(m). 점 크기·링크 반경 자동 스케일 기준 —
+    절대값 기본을 쓰면 물체가 작을 때 점이 겹쳐 털뭉치처럼 뭉개진다."""
+    distances, _ = cKDTree(points).query(points, k=2)
+    return float(np.median(distances[:, 1]))
+
+
+def build_stipple_links(
+    points: np.ndarray, labels: np.ndarray, parts, spacing: float
+) -> np.ndarray:
+    """성좌(constellation) 간선 인덱스, (E, 2) int — 기본은 꺼져 있다(순수 점 스티플).
+
+    켜면 각 점을 최근접 이웃과 반드시 이어 고립점을 없애고, VIS_CLOUD_LINK_FRACTION
+    비율만큼 두 번째 이웃 간선을 더해 사슬·삼각형이 섞인 느낌을 낸다.
+    VIS_CLOUD_LINKS=1 -> 도달 반경 = 점 간격의 2.5배(적응형),
+    VIS_CLOUD_LINK_RADIUS=<m> -> 도달 반경 직접 지정(두 번째 이웃 간선에만 적용되는
+    길이 상한; 최근접 간선은 항상 유지). 같은 파트 점끼리만 이어 문이 열려도
+    간선이 늘어나지 않는다(파트 내 거리는 강체 불변이라 캐노니컬 좌표에서 한 번
+    만들면 전 프레임에 유효).
+    """
+    reach_env = os.environ.get("VIS_CLOUD_LINK_RADIUS")
+    if reach_env:
+        reach = float(reach_env)
+    elif os.environ.get("VIS_CLOUD_LINKS", "0") not in ("", "0"):
+        reach = 2.5 * spacing
+    else:
+        reach = 0.0  # 기본: 간선 없음
+    fraction = float(os.environ.get("VIS_CLOUD_LINK_FRACTION", "0.3"))
+    if reach <= 0.0:
+        return np.zeros((0, 2), dtype=np.int64)
+    rng = np.random.default_rng(OBJECT_SAMPLE_SEED + 3)
+    edges = []
+    for part in parts:
+        indices = np.flatnonzero(labels == part)
+        if len(indices) < 3:
+            continue
+        local_pts = points[indices]
+        # k=3: 자기 자신, 최근접, 두 번째 이웃.
+        distances, neighbors = cKDTree(local_pts).query(local_pts, k=3)
+        local = np.arange(len(indices))
+        # 최근접 간선은 reach와 무관하게 항상 유지 -> 어떤 점도 고립되지 않는다.
+        first = np.stack([local, neighbors[:, 1]], axis=1)
+        second = np.stack([local, neighbors[:, 2]], axis=1)[
+            (distances[:, 2] <= reach) & (rng.random(len(local)) < fraction)
+        ]
+        pairs = np.concatenate([first, second], axis=0)
+        pairs.sort(axis=1)  # (i, j) 정규화 후 양방향 중복 제거
+        pairs = np.unique(pairs, axis=0)
+        edges.append(indices[pairs].astype(np.int64))
+    if not edges:
+        return np.zeros((0, 2), dtype=np.int64)
+    return np.concatenate(edges, axis=0)
+
+
+def add_link_lines(gym, viewer, env, points, colors, edges, width=0.0, ring=4):
+    # 성좌 간선: 선 색은 양 끝점 색의 평균이라 접촉부는 붉게, 나머지는 푸르게 이어진다.
+    # width > 0이면 중심선 + 둘레 평행선 ring개 다발로 두께를 흉내 낸다
+    # (Isaac Gym 선은 항상 1px — thick_axis_segments와 같은 기법).
+    if len(edges) == 0:
+        return
+    starts = points[edges[:, 0]].astype(np.float64)
+    ends = points[edges[:, 1]].astype(np.float64)
+    edge_colors = 0.5 * (colors[edges[:, 0]] + colors[edges[:, 1]])
+    if width <= 0.0:
+        ring = 0
+    if ring > 0:
+        d = ends - starts
+        d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        # d와 평행하지 않은 시드로 수직 기저 (u, v)를 만든다.
+        seed = np.where(np.abs(d[:, 2:3]) < 0.9, [[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]])
+        u = np.cross(d, seed)
+        u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-12)
+        v = np.cross(d, u)
+        angles = 2.0 * np.pi * np.arange(ring) / ring
+        ring_offsets = width * (
+            np.cos(angles)[None, :, None] * u[:, None, :]
+            + np.sin(angles)[None, :, None] * v[:, None, :]
+        )
+        offsets = np.concatenate([np.zeros((len(edges), 1, 3)), ring_offsets], axis=1)
+    else:
+        offsets = np.zeros((len(edges), 1, 3))
+    bundle = offsets.shape[1]
+    start_pts = (starts[:, None, :] + offsets).reshape(-1, 3)
+    end_pts = (ends[:, None, :] + offsets).reshape(-1, 3)
+    vertices = np.stack([start_pts, end_pts], axis=1).astype(np.float32)
+    line_colors = np.repeat(edge_colors, bundle, axis=0).astype(np.float32)
+    gym.add_lines(
+        viewer, env, len(start_pts), vertices.reshape(-1), line_colors.reshape(-1)
+    )
+
+
 def add_contact_points(gym, viewer, env, points, colors, size):
-    # 컨택트 밴드만 점으로 얹는다(색은 build_dense_heatmap에서 미리 계산됨 -> 렌더
-    # 루프 부담 없음). 나머지 표면은 물체 메시 기본색(NO_CONTACT_RGB)이 그대로 보여 솔리드하게.
+    # band 모드 컨택트 밴드 점 렌더러: 균일 크기 축 3방향 십자. 나머지 표면은
+    # 물체 메시(NO_CONTACT_RGB)가 채운다(색은 build_dense_heatmap에서 미리 계산).
     if len(points) == 0:
         return
     offsets = np.eye(3, dtype=np.float32) * size
@@ -223,6 +463,31 @@ def add_contact_points(gym, viewer, env, points, colors, size):
     ends = (points[:, None, :] + offsets[None, :, :]).reshape(-1, 3)
     vertices = np.stack([starts, ends], axis=1).astype(np.float32)
     line_colors = np.repeat(colors, 3, axis=0).astype(np.float32)
+    gym.add_lines(viewer, env, len(starts), vertices.reshape(-1), line_colors.reshape(-1))
+
+
+def add_disc_points(gym, viewer, env, points, colors, sizes, right, up, chords):
+    """cloud 스티플 점 렌더러: 카메라 이미지 평면과 평행한 '채워진 원'.
+
+    Isaac Gym에는 점/원 프리미티브가 없어 원판을 가로 현(chord) `chords`개로
+    채운다. right/up은 그 프레임의 카메라 축(월드 기준)이라 카메라가 돌아도 별이
+    아닌 동그란 점으로 보인다(billboard).
+    """
+    if len(points) == 0:
+        return
+    sizes = np.broadcast_to(
+        np.asarray(sizes, dtype=np.float32).reshape(-1), (len(points),)
+    )
+    # 현의 세로 위치 t(밴드 중앙)와 반폭 sqrt(1-t^2) -> 원 방정식대로 채워진다.
+    t = (np.arange(chords, dtype=np.float32) + 0.5) / chords * 2.0 - 1.0
+    half = np.sqrt(np.maximum(1.0 - t * t, 0.0))
+    radii = sizes[:, None]
+    centers = points[:, None, :] + (radii * t[None, :])[:, :, None] * up[None, None, :]
+    spans = (radii * half[None, :])[:, :, None] * right[None, None, :]
+    starts = (centers - spans).reshape(-1, 3)
+    ends = (centers + spans).reshape(-1, 3)
+    vertices = np.stack([starts, ends], axis=1).astype(np.float32)
+    line_colors = np.repeat(colors, chords, axis=0).astype(np.float32)
     gym.add_lines(viewer, env, len(starts), vertices.reshape(-1), line_colors.reshape(-1))
 
 
@@ -247,6 +512,22 @@ def camera_line(prefix: str, cam_pos, cam_quat, center) -> str:
         '%s VIS_CAM_OFFSET="%.3f,%.3f,%.3f" VIS_CAM_TARGET="%.3f,%.3f,%.3f"'
         % (prefix, *off.tolist(), *toff.tolist())
     )
+
+
+def look_at_basis(eye: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Right-handed frame whose X is the view direction, Y is right, Z is up-ish.
+
+    Used to face the white backdrop at the camera (mirrors visualize_human.py):
+    aligning the board's thin axis with the view direction makes it a flat wall
+    behind the subject whatever the viewpoint.
+    """
+    f = np.asarray(target, dtype=np.float64) - np.asarray(eye, dtype=np.float64)
+    f /= np.linalg.norm(f) + 1e-12
+    r = np.cross(np.array([0.0, 0.0, 1.0]), f)
+    if np.linalg.norm(r) < 1e-6:  # looking straight up/down: world up is useless here
+        r = np.cross(np.array([1.0, 0.0, 0.0]), f)
+    r /= np.linalg.norm(r)
+    return np.stack([f, r, np.cross(f, r)], axis=1)
 
 
 def thick_axis_segments(
@@ -300,14 +581,22 @@ def build_dense_heatmap(
     hinge: dict,
     sparse_labels: np.ndarray,
     max_distance: float,
-) -> list[tuple[np.ndarray, np.ndarray]]:
+    keep_all: bool = False,
+    color_fn=heatmap_colors,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray, float]:
     """Smoothed per-frame heatmap on a dense object surface (canonical frame).
 
     The sparse contact channels follow the GT sampling: label 0 points move
     with the base, label 1 points with the door (channel slices derived from
     ``sparse_labels``, not hardcoded).
     """
-    surface_count = int(os.environ.get("VIS_MAX_SURFACE_VERTICES", "30000"))
+    # cloud(keep_all) 스티플은 점이 성겨야 참고 피규어처럼 보인다 -> band(3만 점)와
+    # 분리된 전용 노브(VIS_CLOUD_SURFACE_VERTICES, 기본 4천 점)를 쓴다.
+    surface_count = (
+        int(os.environ.get("VIS_CLOUD_SURFACE_VERTICES", "4000"))
+        if keep_all
+        else int(os.environ.get("VIS_MAX_SURFACE_VERTICES", "30000"))
+    )
     neighbor_count = int(os.environ.get("VIS_HEATMAP_NEIGHBORS", "8"))
     smoothing_m = float(os.environ.get("VIS_HEATMAP_SMOOTHING_M", "0.035"))
     gamma = float(os.environ.get("VIS_HEATMAP_GAMMA", "2.2"))
@@ -320,6 +609,14 @@ def build_dense_heatmap(
     parts = (0, 1)  # 0 = base ("bottom"), 1 = door ("top")
     dense_masks = {part: surface.labels == part for part in parts}
     sparse_masks = {part: sparse_labels == part for part in parts}
+    # 성좌 간선은 전체 점 배열 인덱스를 쓰므로 모든 점을 유지하는 keep_all(cloud)
+    # 모드에서만 유효하다. band 모드는 빈 간선, spacing 0.
+    spacing = median_nn_spacing(surface.points) if keep_all else 0.0
+    links = (
+        build_stipple_links(surface.points, surface.labels, parts, spacing)
+        if keep_all
+        else np.zeros((0, 2), dtype=np.int64)
+    )
     started = time.monotonic()
     print(f"Densifying heatmap: {surface_count} surface points x {len(door)} frames ...")
     frames = []
@@ -348,27 +645,35 @@ def build_dense_heatmap(
             smoothed[dense_masks[part]] = np.sum(
                 values[frame, sparse_masks[part]][local] * weights, axis=1
             ).astype(np.float32)
-        # 컨택트 밴드만 유지(표면 전체를 점으로 그리면 느리고 점박이). 색을 여기서
-        # 미리 계산해 렌더 루프 부담을 없앤다. 비접촉 부위는 물체 기본색 메시로 표현.
-        active = smoothed < max_distance
-        colors = heatmap_colors(smoothed[active], max_distance, gamma)
+        # band 모드: 컨택트 밴드만 유지(비접촉 부위는 물체 기본색 메시로 표현).
+        # cloud(keep_all) 모드: 표면 전체를 점으로 유지 — 비접촉 점 색은 color_fn이
+        # 정한다(warm: NO_CONTACT_RGB로 수렴, contact: 파랑). 색은 여기서
+        # 미리 계산해 렌더 루프 부담을 없앤다.
+        active = (
+            np.ones(len(smoothed), dtype=bool) if keep_all else smoothed < max_distance
+        )
+        colors = color_fn(smoothed[active], max_distance, gamma)
         frames.append((dense[active].astype(np.float32), colors))
     print(f"Densification done in {time.monotonic() - started:.1f}s")
-    return frames
+    return frames, links, spacing
 
 
 def main() -> None:
     options = parse_options()
+    robot = ROBOT_VIS[options.robot]
     key = f"{options.object}_{options.traj}"
     run_dir = OUT_ROOT / "runs" / options.run
-    pred_path = run_dir / f"pred_{key}.npz"
-    if not pred_path.is_file():
-        # Runs made before trajectories were keyed by object.
-        legacy = run_dir / f"pred_{options.traj}.npz"
-        if not legacy.is_file():
-            raise FileNotFoundError(pred_path)
-        pred_path = legacy
-    gt_path = GT_DIR / options.object / f"{key}_retarget_wristcontact_gt.npz"
+    # Multi-robot runs prefix predictions per bank; single-robot runs and
+    # pre-object-key runs fall through to the older names.
+    candidates = [
+        run_dir / f"pred_{options.robot}_{key}.npz",
+        run_dir / f"pred_{key}.npz",
+        run_dir / f"pred_{options.traj}.npz",
+    ]
+    pred_path = next((path for path in candidates if path.is_file()), None)
+    if pred_path is None:
+        raise FileNotFoundError(candidates[0])
+    gt_path = robot["gt_dir"] / options.object / f"{key}_retarget_wristcontact_gt.npz"
     if not gt_path.is_file():
         raise FileNotFoundError(gt_path)
     pred = np.load(pred_path)
@@ -395,9 +700,16 @@ def main() -> None:
         side_values = np.minimum(left, right)
     show_robot = options.show in ("both", "robot")
     show_map = options.show in ("both", "map")
-    show_object = options.show != "robot"  # --show robot = 손만 (물체 액터 생략)
+    draw_heatmap = show_map and not options.hide_heatmap
+    cloud = draw_heatmap and options.heatmap_style == "cloud"
+    # --show robot = 손만 (물체 액터 생략). --hide-object = 메시 없이 점 구름만.
+    # cloud 모드에서도 메시를 그린다: 점이 표면 위에 얹혀 물체가 함께 보인다
+    # (band 모드가 원래 하던 방식과 동일).
+    show_object = options.show != "robot" and not options.hide_object
     heatmap_frames = None
-    if show_map and not options.hide_heatmap:
+    stipple_links = None
+    cloud_spacing = 0.0
+    if draw_heatmap:
         # Sparse channel part labels: same deterministic sampling as the GT export.
         gt_samples = sample_collision_meshes(
             load_collision_meshes(object_urdf, lambda name: name in {"bottom", "top"}),
@@ -405,9 +717,14 @@ def main() -> None:
             minimum=128,
             seed=OBJECT_SAMPLE_SEED,
         )
-        heatmap_frames = build_dense_heatmap(
+        cloud_color_fn = (
+            contact_cloud_colors
+            if cloud and options.cloud_palette == "contact"
+            else heatmap_colors
+        )
+        heatmap_frames, stipple_links, cloud_spacing = build_dense_heatmap(
             object_urdf, door, contact_pts, side_values, hinge, gt_samples.labels,
-            max_distance,
+            max_distance, keep_all=cloud, color_fn=cloud_color_fn,
         )
     gym = gymapi.acquire_gym()
     parameters = gymapi.SimParams()
@@ -419,9 +736,12 @@ def main() -> None:
     sim = gym.create_sim(0, 0, gymapi.SIM_PHYSX, parameters)
     if sim is None:
         raise RuntimeError("Could not create Isaac Gym simulation")
-    plane = gymapi.PlaneParams()
-    plane.normal = gymapi.Vec3(0.0, 0.0, 1.0)
-    gym.add_ground(sim, plane)
+    # The ground plane renders as a grey grid that no API can recolour, so a white
+    # capture simply leaves it out — playback is kinematic, nothing rests on it.
+    if not options.white_bg:
+        plane = gymapi.PlaneParams()
+        plane.normal = gymapi.Vec3(0.0, 0.0, 1.0)
+        gym.add_ground(sim, plane)
     env = gym.create_env(sim, gymapi.Vec3(-2, -2, -2), gymapi.Vec3(2, 2, 2), 1)
     # --show robot: 물체 액터를 아예 만들지 않아 뷰어에 Allegro 손(+GT triad)만 남는다.
     obj_actor = (
@@ -438,22 +758,17 @@ def main() -> None:
     # --show map: 손 액터를 아예 만들지 않아 뷰어에 물체+컨택트 맵만 남는다.
     hands = (
         {
-            "right": create_actor(
-                gym, sim, env, ALLEGRO_ROOT, ALLEGRO_URDFS["right"], "pred_right"
-            ),
-            "left": create_actor(
-                gym, sim, env, ALLEGRO_ROOT, ALLEGRO_URDFS["left"], "pred_left"
-            ),
+            side: create_actor(
+                gym, sim, env, robot["hand_root"], robot["urdfs"][side], f"pred_{side}"
+            )
+            for side in ("right", "left")
         }
         if show_robot
         else {}
     )
     # Fingers are held flat: only the predicted wrist pose is being inspected.
-    zero_fingers = np.zeros(16, dtype=np.float32)
-    gym.prepare_sim(sim)
-    viewer = gym.create_viewer(sim, gymapi.CameraProperties())
-    if viewer is None:
-        raise RuntimeError("Could not create Isaac Gym viewer")
+    zero_fingers = np.zeros(robot["dofs"], dtype=np.float32)
+    base_to_wrist = {side: robot["base_to_wrist"](side) for side in ("left", "right")}
     tracked = np.concatenate(
         [obj_state[:, 4:7], gt_wrist[:, 0:3] + obj_state[:, 4:7], gt_wrist[:, 9:12] + obj_state[:, 4:7]],
         axis=0,
@@ -475,11 +790,85 @@ def main() -> None:
         )
     position = center + offset
     target = center + target_offset
+    # Backdrop goes in AFTER the object/hand actors so their indices stay put. Isaac
+    # Gym has no viewer background-colour API, so a white photo background is
+    # literally a big white board parked behind the subject (visualize_human.py's
+    # trick), facing the default camera.
+    if options.white_bg:
+        board_opts = gymapi.AssetOptions()
+        board_opts.fix_base_link = True
+        board_opts.disable_gravity = True
+        board = gym.create_box(
+            sim, 0.05, options.bg_size, options.bg_size, board_opts
+        )
+        basis = look_at_basis(position, target)
+        pose = gymapi.Transform()
+        pose.p = gymapi.Vec3(
+            *[float(v) for v in (target + options.bg_dist * basis[:, 0])]
+        )
+        quat = Rotation.from_matrix(basis).as_quat()  # scipy returns XYZW, as Isaac wants
+        pose.r = gymapi.Quat(*[float(v) for v in quat])
+        # own collision group: the board must never interact with the replayed actors
+        board_actor = gym.create_actor(env, board, pose, "backdrop", 1, 0, 0)
+        gym.set_rigid_body_color(
+            env, board_actor, 0, gymapi.MESH_VISUAL, gymapi.Vec3(1.0, 1.0, 1.0)
+        )
+        print(
+            f"backdrop: {options.bg_size:.1f} m board {options.bg_dist:.2f} m behind "
+            f"the camera target, ground grid off"
+        )
+        if options.bg_ambient > 0.0:
+            # Rendered brightness scales with intensity * ambient, so the intensity
+            # stays pinned at 1 and only the ambient term is raised. Flooding the
+            # scene with ambient also flattens out the grey shadow the subject
+            # would otherwise cast onto the board.
+            level = float(np.clip(options.bg_ambient, 0.0, 1.0))
+            gym.set_light_parameters(
+                sim, 0,
+                gymapi.Vec3(1.0, 1.0, 1.0),
+                gymapi.Vec3(level, level, level),
+                gymapi.Vec3(1.0, 1.0, -1.0),
+            )
+            print(f"lighting: ambient raised to {level:.2f}")
+    gym.prepare_sim(sim)
+    viewer = gym.create_viewer(sim, gymapi.CameraProperties())
+    if viewer is None:
+        raise RuntimeError("Could not create Isaac Gym viewer")
     gym.viewer_camera_look_at(
         viewer, None, gymapi.Vec3(*position.tolist()), gymapi.Vec3(*target.tolist())
     )
     speed = float(os.environ.get("VIS_PLAYBACK_SPEED", "1.0"))
-    point_size = float(os.environ.get("VIS_POINT_SIZE", "0.006"))
+    # cloud 스티플 점 반지름 기본값은 실측 점 간격의 0.8배 -> 참고 피규어처럼 굵직한
+    # 점. 큰 점끼리는 살짝 겹치기도 하는데 그게 스티플 그림의 자연스러운 모습이다.
+    # VIS_POINT_SIZE가 항상 우선.
+    point_size_env = os.environ.get("VIS_POINT_SIZE")
+    if point_size_env:
+        point_size = float(point_size_env)
+    elif cloud and cloud_spacing > 0.0:
+        point_size = 0.8 * cloud_spacing
+    else:
+        point_size = 0.006
+    # cloud 원판 점을 채우는 현 개수(점당 선 수). 화면에서 점을 크게 볼수록 키운다.
+    disc_chords = int(os.environ.get("VIS_DOT_FILL_LINES", "9"))
+    # 성좌 간선 두께(반지름). 기본은 점 간격의 0.1배; VIS_CLOUD_LINK_WIDTH가 우선.
+    link_width_env = os.environ.get("VIS_CLOUD_LINK_WIDTH")
+    if link_width_env:
+        link_width = float(link_width_env)
+    elif cloud_spacing > 0.0:
+        link_width = 0.10 * cloud_spacing
+    else:
+        link_width = 0.0
+    # cloud 스티플: 참고 피규어처럼 점 크기를 무작위로 섞는다(작은 점 다수 + 굵은 점
+    # 소수). 표면 샘플 순서가 프레임 간 고정이라 각 점의 크기도 프레임 간 고정된다.
+    stipple_sizes = None
+    if cloud and heatmap_frames:
+        jitter = float(os.environ.get("VIS_STIPPLE_JITTER", "1.0"))
+        rng = np.random.default_rng(OBJECT_SAMPLE_SEED + 2)
+        u = rng.random(len(heatmap_frames[0][0]))
+        scale = 0.35 + 1.45 * np.power(u, 1.6)  # 평균 ~1, 범위 [0.35, 1.8]
+        # jitter > ~1.5에서 작은 점이 음수/0 크기로 접히지 않게 하한을 둔다.
+        factor = np.maximum(1.0 + (scale - 1.0) * jitter, 0.1)
+        stipple_sizes = (point_size * factor).astype(np.float32)
     # --axis_len wins over the env knob; without it the old VIS_GIZMO_SIZE behaviour stands.
     axis_size = (
         options.axis_len
@@ -496,7 +885,12 @@ def main() -> None:
                 "RGB triads = retarget-GT wrist" + (" (thick)" if options.wrist_axes else "")
             )
     if heatmap_frames is not None:
-        legend.append("warm band = PREDICTED contact")
+        if cloud and options.cloud_palette == "contact":
+            legend.append("point cloud: red = PREDICTED contact, blue = no contact")
+        elif cloud:
+            legend.append("point cloud = PREDICTED contact (full surface)")
+        else:
+            legend.append("warm band = PREDICTED contact")
     print(
         f"traj {options.traj} ({split}) [--show {options.show}]: "
         f"{', '.join(legend) or 'object only'}. Ctrl+C to stop."
@@ -534,7 +928,7 @@ def main() -> None:
                 for side in ("left", "right"):
                     pred_world = world_from_obj @ wrist9_matrix(pred_wrist[frame, HAND_SLICES[side]])
                     set_actor_root(
-                        gym, env, hands[side], pred_world @ np.linalg.inv(BASE_TO_WRIST)
+                        gym, env, hands[side], pred_world @ np.linalg.inv(base_to_wrist[side])
                     )
                     set_actor_dofs(gym, env, hands[side], zero_fingers)
                     if not options.hide_gt:
@@ -546,9 +940,24 @@ def main() -> None:
                     points_world = (
                         dense_points @ world_from_obj[:3, :3].T + world_from_obj[:3, 3]
                     ).astype(np.float32)
-                    add_contact_points(
-                        gym, viewer, env, points_world, dense_colors, point_size
-                    )
+                    # 간선을 먼저 그려 점이 선 위에 얹힌 것처럼 보이게 한다.
+                    if stipple_links is not None:
+                        add_link_lines(
+                            gym, viewer, env, points_world, dense_colors,
+                            stipple_links, width=link_width,
+                        )
+                    if cloud:
+                        # 카메라 축과 평행한 billboard 원판 -> 어느 각도에서도 원.
+                        cam_axes = Rotation.from_quat(cam_quat).as_matrix()
+                        add_disc_points(
+                            gym, viewer, env, points_world, dense_colors,
+                            stipple_sizes if stipple_sizes is not None else point_size,
+                            cam_axes[:, 0], cam_axes[:, 1], disc_chords,
+                        )
+                    else:
+                        add_contact_points(
+                            gym, viewer, env, points_world, dense_colors, point_size
+                        )
             gym.step_graphics(sim)
             gym.draw_viewer(viewer, sim, True)
             gym.poll_viewer_events(viewer)

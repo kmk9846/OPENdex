@@ -102,27 +102,19 @@ def step_contact_error(task):
     ).view(num_envs, -1, 3) + task.object_pos.unsqueeze(1)
     world = world.view(num_envs, 2, cap, 3)
 
+    # Mirror _update_contact_targets: shadow adds the little finger.
+    finger_order = (
+        ["ff", "lf", "mf", "rf", "th"]
+        if task.used_hand_type == "shadow"
+        else ["ff", "mf", "rf", "th"]
+    )
     probes = {
-        "left": torch.stack(
-            [
-                task.left_hand_ff_pos,
-                task.left_hand_mf_pos,
-                task.left_hand_rf_pos,
-                task.left_hand_th_pos,
-                task.dexterous_left_hand_pos,
-            ],
+        side: torch.stack(
+            [getattr(task, f"{side}_hand_{finger}_pos") for finger in finger_order]
+            + [getattr(task, f"dexterous_{side}_hand_pos")],
             dim=1,
-        ),
-        "right": torch.stack(
-            [
-                task.right_hand_ff_pos,
-                task.right_hand_mf_pos,
-                task.right_hand_rf_pos,
-                task.right_hand_th_pos,
-                task.dexterous_right_hand_pos,
-            ],
-            dim=1,
-        ),
+        )
+        for side in ("left", "right")
     }
 
     dist_sum = torch.zeros(num_envs, device=task.device)
@@ -155,6 +147,12 @@ def main():
     cfg["env"]["used_hand_type"] = args.hand
     cfg["env"]["traj_index"] = args.traj_index
     cfg["env"]["wrist_pred_path"] = args.wrist_pred_path
+    if args.hand_base_setback is not None:
+        cfg["env"]["hand_base_setback"] = args.hand_base_setback
+    if args.hand_base_spread is not None:
+        cfg["env"]["hand_base_spread"] = args.hand_base_spread
+    if args.no_contact_target:
+        cfg["env"]["use_contact_target"] = False
     cfg["env"]["disableEarlyReset"] = True  # metric thresholds applied offline
     cfg["record_video"] = False
     set_seed(cfg_train.get("seed", -1), cfg_train.get("torch_deterministic", False))

@@ -65,6 +65,15 @@ if __name__ == '__main__':
     if args.wrist_pred_path:
         cfg["env"]["wrist_pred_path"] = args.wrist_pred_path
 
+    if args.hand_base_setback is not None:
+        cfg["env"]["hand_base_setback"] = args.hand_base_setback
+
+    if args.hand_base_spread is not None:
+        cfg["env"]["hand_base_spread"] = args.hand_base_spread
+
+    if args.no_contact_target:
+        cfg["env"]["use_contact_target"] = False
+
     if args.use_fingertip_reward:
         cfg["env"]["use_fingertip_reward"] = args.use_fingertip_reward
         
@@ -90,6 +99,8 @@ if __name__ == '__main__':
                 cfg["experiment_name"] += "_use_fingertip_reward"
             if args.use_hierarchy:
                 cfg["experiment_name"] += "_use_hierarchy"
+            if args.no_contact_target:
+                cfg["experiment_name"] += "_nocontact"
                 
     agent_index = None
     task, env = parse_task(args, cfg, cfg_train, sim_params, agent_index)

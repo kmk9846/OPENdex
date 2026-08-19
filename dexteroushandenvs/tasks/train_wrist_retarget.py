@@ -68,6 +68,7 @@ import re
 import signal
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -326,6 +327,7 @@ def evaluate(
     cond_wrist: bool = False,
     wrist_residual: bool = False,
     robot_tokens: torch.Tensor | None = None,
+    file_prefix: str = "",
 ) -> list[dict]:
     device = cond_n.device
     ema.eval()
@@ -438,13 +440,145 @@ def evaluate(
             row["mode_cm"] = row["gt_mode_cm"] = ""
         rows.append(row)
         np.savez_compressed(
-            run_dir / f"pred_{name}.npz",
+            run_dir / f"pred_{file_prefix}{name}.npz",
             pred_wrist=pred_wrist,
             pred_contact=pred_contact,
             gt_wrist=gt["wrist"],
             split=row["split"],
         )
     return rows
+
+
+def prepare_bank(
+    bank_name: str,
+    pattern: str,
+    tokens: "torch.Tensor | None",
+    tokens_np: "np.ndarray | None",
+    args: argparse.Namespace,
+    device: torch.device,
+    holdout_all: set,
+    run_dir: Path,
+    cond_wrist: bool,
+    randomize_base: bool,
+    cond_human: bool,
+    wrist_residual: bool,
+) -> SimpleNamespace:
+    """Load one robot's GT into normalised GPU tensors with per-robot stats.
+
+    ``bank_name`` is empty for single-robot runs (historical artifact names);
+    multi-robot runs suffix per-bank artifacts (norm stats, anchor template)
+    and keep separate wrist/contact statistics because hand sizes differ.
+    """
+    trajectories = load_trajectories(pattern)
+    holdout = holdout_all & set(trajectories)
+    human_width = 0
+    anchor_templates = None
+    if cond_human:
+        missing = [n for n, entry in trajectories.items() if "human" not in entry]
+        if missing:
+            raise SystemExit(
+                f"--cond-human on but {len(missing)} trajectories lack human_kp "
+                f"sidecars (run export_human_kp.py): {missing[:5]}..."
+            )
+        joint_subset = {
+            "wrist": [0],           # wrist position only — no orientation, no fingers
+            "palm": [0, 1, 7],      # + index/pinky MCP (defines the palm plane)
+            "rigid": RIGID_JOINTS,  # the rigid carpus (anchor points)
+            "all": list(range(21)),
+        }[args.human_joints]
+        human_width = 2 * 3 * len(joint_subset)
+        if wrist_residual and args.rot_anchor == "procrustes":
+            # Template from TRAIN trajectories only (holdout stays unseen).
+            train_entries = [
+                entry for name, entry in trajectories.items() if name not in holdout
+            ]
+            anchor_templates = [
+                carpus_template(train_entries, hand) for hand in range(2)
+            ]
+        for entry in trajectories.values():
+            keypoints = entry["human"].reshape(T, 2, 21, 3)
+            selected = keypoints[:, :, joint_subset, :]
+            entry["cond"] = np.concatenate(
+                [entry["cond"], selected.reshape(T, human_width)], axis=1
+            )
+            entry["human_wrist"] = keypoints[:, :, 0, :].copy()   # (T,2,3)
+            if wrist_residual:
+                anchor = np.empty((T, 2, 3, 3), dtype=np.float64)
+                for hand in range(2):
+                    joints = keypoints[:, hand].astype(np.float64)
+                    anchor[:, hand] = (
+                        procrustes_anchor(joints, anchor_templates[hand])
+                        if anchor_templates is not None
+                        else plane_anchor(joints)
+                    )
+                entry["palm_rot"] = anchor
+                # Residual targets: translation relative to the human wrist,
+                # rotation relative to the hand anchor frame. Both offsets are
+                # small and demonstration-consistent, so predictions follow
+                # out-of-distribution human hands instead of snapping back to
+                # training styles.
+                residual = entry["wrist"].copy()
+                residual[:, 0:3] -= entry["human_wrist"][:, 0]
+                residual[:, 9:12] -= entry["human_wrist"][:, 1]
+                for hand, offset in ((0, 0), (1, 9)):
+                    mats = rot6d_to_mats(
+                        entry["wrist"][:, offset + 3 : offset + 9].astype(np.float64)
+                    )
+                    delta = np.einsum("fji,fjk->fik", anchor[:, hand], mats)
+                    residual[:, offset + 3 : offset + 9] = mats_to_rot6d(delta)
+                entry["wrist_res"] = residual.astype(np.float32)
+    names = list(trajectories)
+    train_names = [n for n in names if n not in holdout]
+    if not train_names:
+        raise SystemExit(
+            f"No training trajectories left after holdout ({bank_name or 'default'})"
+        )
+
+    suffix = f"_{bank_name}" if bank_name else ""
+    if anchor_templates is not None:
+        # Needed to rebuild the rotation anchor at deployment time.
+        np.savez(
+            run_dir / f"rot_anchor_template{suffix}.npz",
+            left=anchor_templates[0], right=anchor_templates[1],
+        )
+    stats_path = run_dir / f"norm_stats{suffix}.npz"
+    build_norm_stats(trajectories, train_names, stats_path, randomize_base)
+    stats = NormStats(stats_path, device)
+
+    def to_normed(key: str, name: str) -> torch.Tensor:
+        tensor = torch.tensor(trajectories[name][key], device=device)
+        if key == "cond":
+            return normalize_cond(stats, tensor)
+        return stats.normalize(key, tensor)
+
+    cond_n = torch.stack([to_normed("cond", n) for n in names])          # (N,T,cond_width-18)
+    wrist_n = torch.stack([to_normed("wrist", n) for n in names])        # (N,T,18) absolute, ctx
+    target_key = "wrist_res" if wrist_residual else "wrist"
+    target_n = torch.stack([to_normed(target_key, n) for n in names])    # (N,T,18) regression target
+    contact_n = torch.stack([to_normed("contact", n) for n in names])    # (N,T,2048)
+    train_ids = torch.tensor(
+        [names.index(n) for n in train_names], device=device
+    )
+    # Raw obj_state (numpy) + its normalisation, for the base augmentation.
+    state_raw = np.stack([trajectories[n]["state"] for n in names])      # (N,T,7)
+    stats_arrays = np.load(stats_path)
+    state_mean_np = stats_arrays["obj_state_mean"].astype(np.float64)
+    state_std_np = stats_arrays["obj_state_std"].astype(np.float64)
+    # Context noise, in normalised units (translations are z-scored, rot6d raw).
+    ctx_noise = torch.full((WRIST_W,), args.ctx_noise_rot, device=device)
+    for offset in (0, 9):
+        ctx_noise[offset:offset + 3] = (
+            args.ctx_noise_pos / stats.tensors["wrist_std"][offset:offset + 3]
+        )
+    return SimpleNamespace(
+        name=bank_name, trajectories=trajectories, names=names,
+        train_names=train_names, holdout=holdout, stats=stats,
+        cond_n=cond_n, wrist_n=wrist_n, target_n=target_n, contact_n=contact_n,
+        train_ids=train_ids, state_raw=state_raw,
+        state_mean_np=state_mean_np, state_std_np=state_std_np,
+        ctx_noise=ctx_noise, tokens=tokens, tokens_np=tokens_np,
+        cond_width=COND_W + human_width + (WRIST_W if cond_wrist else 0),
+    )
 
 
 def main() -> None:
@@ -470,10 +604,13 @@ def main() -> None:
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument(
         "--robot", default="",
-        help="condition on this robot's kinematic structure tokens "
+        help="condition on these robots' kinematic structure tokens "
              "(results/robot_tokens/<robot>.npz from "
-             "export_robot_structure_tokens.py); empty = no embodiment input "
-             "(the historical model)",
+             "export_robot_structure_tokens.py). Comma list = joint "
+             "multi-embodiment training with per-step robot round-robin; "
+             "non-allegro robots default their GT to "
+             "results/retarget_gt_<robot>/ (override via --gt-glob "
+             "'name=glob,...'). Empty = no embodiment input (historical model)",
     )
     parser.add_argument(
         "--robot-tokens", type=Path, default=None,
@@ -545,135 +682,80 @@ def main() -> None:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    robot_tokens = None
-    robot_np = None
-    if args.robot or args.robot_tokens:
-        tokens_path = args.robot_tokens or (
-            REPO / "results/robot_tokens" / f"{args.robot}.npz"
-        )
+    robot_names = [r.strip() for r in args.robot.split(",") if r.strip()]
+    multi = len(robot_names) > 1
+    if args.robot_tokens is not None and len(robot_names) != 1:
+        raise SystemExit("--robot-tokens overrides the npz for exactly one --robot name")
+
+    token_arrays: dict = {}
+    for name in robot_names:
+        tokens_path = args.robot_tokens or (REPO / "results/robot_tokens" / f"{name}.npz")
         if not tokens_path.is_file():
             raise SystemExit(
                 f"No robot tokens at {tokens_path} — run "
-                f"export_robot_structure_tokens.py --robot {args.robot or '<name>'}"
+                f"export_robot_structure_tokens.py --robot {name}"
             )
-        robot_np = np.load(tokens_path)["tokens"].astype(np.float32)
-        robot_tokens = torch.tensor(robot_np, device=device)
+        token_arrays[name] = np.load(tokens_path)["tokens"].astype(np.float32)
         print(
-            f"[train] robot tokens: {args.robot or tokens_path.stem} "
-            f"{tuple(robot_np.shape)} from {tokens_path}"
+            f"[train] robot tokens: {name} {token_arrays[name].shape} from {tokens_path}"
         )
-    robot_width = 0 if robot_np is None else robot_np.shape[1]
+    widths = {arr.shape[1] for arr in token_arrays.values()}
+    if len(widths) > 1:
+        raise SystemExit(f"robot token widths differ across robots: {sorted(widths)}")
+    robot_width = widths.pop() if widths else 0
 
-    trajectories = load_trajectories(args.gt_glob)
     holdout = {t.strip() for t in args.holdout.split(",") if t.strip()}
-    unknown = holdout - set(trajectories)
-    if unknown:
-        raise SystemExit(f"--holdout entries not found: {sorted(unknown)}")
-    human_width = 0
-    anchor_templates = None
-    if cond_human:
-        missing = [n for n, entry in trajectories.items() if "human" not in entry]
-        if missing:
-            raise SystemExit(
-                f"--cond-human on but {len(missing)} trajectories lack human_kp "
-                f"sidecars (run export_human_kp.py): {missing[:5]}..."
-            )
-        joint_subset = {
-            "wrist": [0],           # wrist position only — no orientation, no fingers
-            "palm": [0, 1, 7],      # + index/pinky MCP (defines the palm plane)
-            "rigid": RIGID_JOINTS,  # the rigid carpus (anchor points)
-            "all": list(range(21)),
-        }[args.human_joints]
-        human_width = 2 * 3 * len(joint_subset)
-        if wrist_residual and args.rot_anchor == "procrustes":
-            # Template from TRAIN trajectories only (holdout stays unseen).
-            train_entries = [
-                entry for name, entry in trajectories.items() if name not in holdout
-            ]
-            anchor_templates = [
-                carpus_template(train_entries, hand) for hand in range(2)
-            ]
-        for entry in trajectories.values():
-            keypoints = entry["human"].reshape(T, 2, 21, 3)
-            selected = keypoints[:, :, joint_subset, :]
-            entry["cond"] = np.concatenate(
-                [entry["cond"], selected.reshape(T, human_width)], axis=1
-            )
-            entry["human_wrist"] = keypoints[:, :, 0, :].copy()   # (T,2,3)
-            if wrist_residual:
-                anchor = np.empty((T, 2, 3, 3), dtype=np.float64)
-                for hand in range(2):
-                    joints = keypoints[:, hand].astype(np.float64)
-                    anchor[:, hand] = (
-                        procrustes_anchor(joints, anchor_templates[hand])
-                        if anchor_templates is not None
-                        else plane_anchor(joints)
-                    )
-                entry["palm_rot"] = anchor
-                # Residual targets: translation relative to the human wrist,
-                # rotation relative to the hand anchor frame. Both offsets are
-                # small and demonstration-consistent, so predictions follow
-                # out-of-distribution human hands instead of snapping back to
-                # training styles.
-                residual = entry["wrist"].copy()
-                residual[:, 0:3] -= entry["human_wrist"][:, 0]
-                residual[:, 9:12] -= entry["human_wrist"][:, 1]
-                for hand, offset in ((0, 0), (1, 9)):
-                    mats = rot6d_to_mats(
-                        entry["wrist"][:, offset + 3 : offset + 9].astype(np.float64)
-                    )
-                    delta = np.einsum("fji,fjk->fik", anchor[:, hand], mats)
-                    residual[:, offset + 3 : offset + 9] = mats_to_rot6d(delta)
-                entry["wrist_res"] = residual.astype(np.float32)
-    names = list(trajectories)
-    train_names = [n for n in names if n not in holdout]
-    if not train_names:
-        raise SystemExit("No training trajectories left after holdout")
-
     run_dir = OUT_ROOT / "runs" / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
-    if anchor_templates is not None:
-        # Needed to rebuild the rotation anchor at deployment time.
-        np.savez(
-            run_dir / "rot_anchor_template.npz",
-            left=anchor_templates[0], right=anchor_templates[1],
+
+    def bank_patterns() -> list:
+        """(robot name, GT glob) per bank; token count may differ per robot,
+        token width may not (checked above)."""
+        if not multi:
+            return [(robot_names[0] if robot_names else "", args.gt_glob)]
+        overrides = dict(
+            part.split("=", 1) for part in args.gt_glob.split(",") if "=" in part
         )
-    stats_path = run_dir / "norm_stats.npz"
-    build_norm_stats(trajectories, train_names, stats_path, randomize_base)
-    stats = NormStats(stats_path, device)
+        if args.gt_glob != GT_GLOB and not overrides:
+            raise SystemExit("multi-robot runs take --gt-glob as 'name=glob,...' pairs")
+        patterns = []
+        for name in robot_names:
+            default = (
+                GT_GLOB if name == "allegro"
+                else str(REPO / f"results/retarget_gt_{name}/*/*_retarget_wristcontact_gt.npz")
+            )
+            patterns.append((name, overrides.get(name, default)))
+        return patterns
 
-    def to_normed(key: str, name: str) -> torch.Tensor:
-        tensor = torch.tensor(trajectories[name][key], device=device)
-        if key == "cond":
-            return normalize_cond(stats, tensor)
-        return stats.normalize(key, tensor)
+    banks = []
+    for name, pattern in bank_patterns():
+        tokens_np = token_arrays.get(name)
+        bank = prepare_bank(
+            name if multi else "", pattern,
+            None if tokens_np is None else torch.tensor(tokens_np, device=device),
+            tokens_np, args, device, holdout, run_dir,
+            cond_wrist, randomize_base, cond_human, wrist_residual,
+        )
+        bank.name = name
+        banks.append(bank)
+        print(
+            f"[train] bank {name or 'default'}: {len(bank.train_names)} train / "
+            f"{len(bank.holdout)} holdout trajs"
+        )
+    unknown = holdout - set().union(*(set(bank.trajectories) for bank in banks))
+    if unknown:
+        raise SystemExit(f"--holdout entries not found: {sorted(unknown)}")
+    cond_widths = {bank.cond_width for bank in banks}
+    if len(cond_widths) != 1:
+        raise SystemExit(f"conditioning widths differ across banks: {cond_widths}")
 
-    cond_n = torch.stack([to_normed("cond", n) for n in names])          # (N,T,cond_width-18)
-    wrist_n = torch.stack([to_normed("wrist", n) for n in names])        # (N,T,18) absolute, ctx
-    target_key = "wrist_res" if wrist_residual else "wrist"
-    target_n = torch.stack([to_normed(target_key, n) for n in names])    # (N,T,18) regression target
-    contact_n = torch.stack([to_normed("contact", n) for n in names])    # (N,T,2048)
-    train_ids = torch.tensor(
-        [names.index(n) for n in train_names], device=device
-    )
-    # Raw obj_state (numpy) + its normalisation, for the base augmentation.
-    state_raw = np.stack([trajectories[n]["state"] for n in names])      # (N,T,7)
-    stats_arrays = np.load(stats_path)
-    state_mean_np = stats_arrays["obj_state_mean"].astype(np.float64)
-    state_std_np = stats_arrays["obj_state_std"].astype(np.float64)
     augment_rng = np.random.default_rng(args.seed + 1)
-    # Context noise, in normalised units (translations are z-scored, rot6d raw).
-    ctx_noise = torch.full((WRIST_W,), args.ctx_noise_rot, device=device)
-    for offset in (0, 9):
-        ctx_noise[offset:offset + 3] = (
-            args.ctx_noise_pos / stats.tensors["wrist_std"][offset:offset + 3]
-        )
     # Per-channel wrist loss weight: emphasise the rot6d channels.
     wrist_weight = torch.ones(WRIST_W, device=device)
     for offset in (0, 9):
         wrist_weight[offset + 3 : offset + 9] = args.rot_loss_weight
 
-    cond_width = COND_W + human_width + (WRIST_W if cond_wrist else 0)
+    cond_width = cond_widths.pop()
     net = (
         WristContactACT(cond_width=cond_width, robot_width=robot_width)
         if args.model == "act"
@@ -701,13 +783,18 @@ def main() -> None:
 
     parameter_count = sum(p.numel() for p in net.parameters()) / 1e6
     print(
-        f"[train] model {parameter_count:.1f}M params, {len(train_names)} train "
-        f"trajs {train_names}, holdout {sorted(holdout) or 'none'}"
+        f"[train] model {parameter_count:.1f}M params, "
+        f"{sum(len(b.train_names) for b in banks)} train trajs across "
+        f"{len(banks)} bank(s), holdout {sorted(holdout) or 'none'}"
+    )
+    train_trajs = (
+        {bank.name: bank.train_names for bank in banks}
+        if multi else banks[0].train_names
     )
     (run_dir / "config.json").write_text(
         json.dumps(
             {**{k: str(v) for k, v in vars(args).items()},
-             "train_trajs": train_names, "holdout": sorted(holdout)},
+             "train_trajs": train_trajs, "holdout": sorted(holdout)},
             indent=2,
         )
     )
@@ -733,12 +820,15 @@ def main() -> None:
                 "model": net.state_dict(),
                 "ema": ema.state_dict(),
                 "step": step,
-                "train_trajs": train_names,
+                "train_trajs": train_trajs,
                 "holdout": sorted(holdout),
                 "model_type": args.model,
                 # Embedded so deployment needs no robot_tokens npz lookup.
                 "robot": args.robot or None,
-                "robot_tokens": robot_np,
+                "robot_tokens": (
+                    {bank.name: bank.tokens_np for bank in banks}
+                    if multi else banks[0].tokens_np
+                ),
                 "arch": {
                     "d": 512, "nhead": 4, "ff": 1024, "win": WIN,
                     "robot_width": robot_width,
@@ -755,19 +845,30 @@ def main() -> None:
         return path
 
     def run_eval(step: int) -> None:
-        rows = evaluate(
-            ema, diffusion, stats, trajectories, cond_n, names, holdout, run_dir,
-            step, args.eval_stride, cond_wrist, wrist_residual, robot_tokens,
-        )
+        rows = []
+        for bank in banks:
+            bank_rows = evaluate(
+                ema, diffusion, bank.stats, bank.trajectories, bank.cond_n,
+                bank.names, bank.holdout, run_dir, step, args.eval_stride,
+                cond_wrist, wrist_residual, bank.tokens,
+                file_prefix=f"{bank.name}_" if multi else "",
+            )
+            if multi:
+                for row in bank_rows:
+                    row["traj"] = f"{bank.name}:{row['traj']}"
+            rows.extend(bank_rows)
         for row in rows:
             curve_writer.writerow(row)
             for key in curve_fields[3:]:
-                tb.add_scalar(f"traj_{key}/{row['traj']}", row[key], step)
+                if row[key] != "":  # e.g. contact_mae_mm with no GT contact <2cm
+                    tb.add_scalar(f"traj_{key}/{row['traj']}", row[key], step)
         curve_stream.flush()
         for split in ("train", "heldout"):
             subset = [r for r in rows if r["split"] == split]
             if subset:
-                mean = lambda key: sum(r[key] for r in subset) / len(subset)
+                def mean(key):
+                    values = [r[key] for r in subset if r[key] != ""]
+                    return sum(values) / len(values) if values else float("nan")
                 for key in curve_fields[3:]:
                     tb.add_scalar(f"eval_{split}/{key}", mean(key), step)
                 print(
@@ -794,8 +895,11 @@ def main() -> None:
     net.train()
     started = time.monotonic()
     for step in range(args.steps):
-        chosen = train_ids[
-            torch.randint(0, len(train_ids), (args.batch_size,), device=device)
+        # Round-robin over robot banks: every batch is single-robot (one token
+        # set broadcast to the batch), every robot gets equal exposure.
+        bank = banks[step % len(banks)]
+        chosen = bank.train_ids[
+            torch.randint(0, len(bank.train_ids), (args.batch_size,), device=device)
         ]
         # Edge-padded window sampling: virtual starts overhang both sequence
         # ends (indices clamp to the valid range), so head/tail frames appear
@@ -807,9 +911,9 @@ def main() -> None:
             starts[:, None] + torch.arange(WIN, device=device)[None], 0, T - 1
         )
         gather = lambda tensor: tensor[chosen[:, None], index]
-        cond = gather(cond_n)
-        gt_c = gather(contact_n)
-        gt_w = gather(target_n)
+        cond = gather(bank.cond_n)
+        gt_c = gather(bank.contact_n)
+        gt_w = gather(bank.target_n)
         if randomize_base:
             # Random world yaw + translation on the base-placement channels
             # (rotation about the window's first-frame position keeps values in
@@ -818,7 +922,7 @@ def main() -> None:
             # otherwise uses to identify trajectories.
             chosen_np = chosen.cpu().numpy()
             index_np = index.cpu().numpy()
-            window_state = state_raw[chosen_np[:, None], index_np]     # (B,W,7)
+            window_state = bank.state_raw[chosen_np[:, None], index_np]  # (B,W,7)
             batch = len(chosen_np)
             yaw = augment_rng.uniform(-np.pi, np.pi, batch)
             shift = augment_rng.uniform((-0.4, -0.4, -0.1), (0.4, 0.4, 0.1), (batch, 3))
@@ -839,15 +943,15 @@ def main() -> None:
                 [window_state[:, :, :1], rotvec, translation], axis=2
             )
             cond[..., 3072:COND_W] = torch.tensor(
-                (augmented - state_mean_np) / state_std_np,
+                (augmented - bank.state_mean_np) / bank.state_std_np,
                 dtype=torch.float32, device=device,
             )
         if cond_wrist:
-            context = wrist_n[chosen, index[:, 0]]
-            context = context + torch.randn_like(context) * ctx_noise
+            context = bank.wrist_n[chosen, index[:, 0]]
+            context = context + torch.randn_like(context) * bank.ctx_noise
             cond = torch.cat([cond, context.unsqueeze(1).expand(-1, WIN, -1)], dim=-1)
         if args.model == "act":
-            pred_c, pred_w = net.predict(net.encode(cond, robot_tokens))
+            pred_c, pred_w = net.predict(net.encode(cond, bank.tokens))
         else:
             t = torch.randint(0, DIFFUSION_STEPS, (args.batch_size,), device=device)
             x_c = diffusion.add_noise(gt_c, torch.randn_like(gt_c), t)

@@ -67,7 +67,18 @@ ROBOTS = {
         "root_link": "base_link",
         "wrist_link": "wrist",
     },
-    # "shadow": to be added with the Shadow retarget pipeline.
+    "shadow": {
+        # Rooted at the palm: WRJ1/WRJ2 (forearm->wrist->palm) are excluded so
+        # finger chains stay <= MAX_SLOTS and wrist articulation is absorbed
+        # into the predicted base pose, mirroring the Allegro convention.
+        # NOTE: the wrist frame here (= palm frame) must match whatever frame
+        # the Shadow GT export uses for wrist_cano — re-extract (seconds) if
+        # that export settles on a different link/offset.
+        "right": REPO / "assets/urdf/shadow_hand/shadow_hand_right.urdf",
+        "left": REPO / "assets/urdf/shadow_hand/shadow_hand_left.urdf",
+        "root_link": "palm",
+        "wrist_link": "palm",
+    },
 }
 
 KEYPOSE_FRACTIONS = (0.0, 0.5, 1.0)

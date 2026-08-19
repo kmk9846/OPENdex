@@ -38,6 +38,30 @@ GT_ROOT = REPO / "dexteroushandenvs/results/retarget_gt"
 T = 500
 INDICES = 120 + 2 * np.arange(T)
 
+# The MANO keypoints are robot-independent (verified identical across the
+# allegro/shadow retargets of one demo), but each robot's GT dir needs its own
+# sidecars because the trajectory sets differ.
+ROBOTS = {
+    "allegro": {
+        "gt_root": GT_ROOT,
+        "assets_root": REPO / "assets/retarget/allegro",
+    },
+    "shadow": {
+        "gt_root": REPO / "dexteroushandenvs/results/retarget_gt_shadow",
+        "assets_root": REPO / "assets/retarget/shadow",
+    },
+}
+
+
+def resolve_with_fallback(object_name: str, traj: str, assets_root: str):
+    """Legacy GT keys ('04_02') may map to 's_04_02' folders (Shadow layout)."""
+    try:
+        return resolve_retarget_files("auto", object_name, traj, assets_root=assets_root)
+    except FileNotFoundError:
+        return resolve_retarget_files(
+            "auto", object_name, "_" + traj.lstrip("_"), assets_root=assets_root
+        )
+
 
 def hand_key(data: "np.lib.npyio.NpzFile", stem: str, side: str) -> str:
     if f"{stem}_{side}" in data.files:
@@ -47,8 +71,10 @@ def hand_key(data: "np.lib.npyio.NpzFile", stem: str, side: str) -> str:
     raise KeyError(f"{stem}[_{side}] missing; available: {sorted(data.files)}")
 
 
-def export_trajectory(object_name: str, traj: str, gt_path: Path) -> Path:
-    left_file, right_file = resolve_retarget_files("auto", object_name, traj)
+def export_trajectory(
+    object_name: str, traj: str, gt_path: Path, assets_root: str
+) -> Path:
+    left_file, right_file = resolve_with_fallback(object_name, traj, assets_root)
     keypoints = {}
     base_pose = None
     for side, npz_path in (("left", left_file), ("right", right_file)):
@@ -91,21 +117,24 @@ def export_trajectory(object_name: str, traj: str, gt_path: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--objects", nargs="*", default=None,
-                        help="default: every object folder under results/retarget_gt")
+                        help="default: every object folder under the robot's GT root")
+    parser.add_argument("--robot", default="allegro", choices=sorted(ROBOTS))
     args = parser.parse_args()
+    gt_root = ROBOTS[args.robot]["gt_root"]
+    assets_root = str(ROBOTS[args.robot]["assets_root"])
 
     objects = args.objects or sorted(
-        folder.name for folder in GT_ROOT.iterdir() if folder.is_dir()
+        folder.name for folder in gt_root.iterdir() if folder.is_dir()
     )
     total = 0
     for object_name in objects:
-        pattern = str(GT_ROOT / object_name / "*_retarget_wristcontact_gt.npz")
+        pattern = str(gt_root / object_name / "*_retarget_wristcontact_gt.npz")
         for gt_file in sorted(glob.glob(pattern)):
             gt_path = Path(gt_file)
             traj = gt_path.name.replace(f"{object_name}_", "", 1).replace(
                 "_retarget_wristcontact_gt.npz", ""
             )
-            output = export_trajectory(object_name, traj, gt_path)
+            output = export_trajectory(object_name, traj, gt_path, assets_root)
             total += 1
         print(f"[{object_name}] exported {len(glob.glob(pattern))} trajectories")
     print(f"Exported {total} human-keypoint sidecars")
