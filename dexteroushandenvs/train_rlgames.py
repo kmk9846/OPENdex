@@ -48,6 +48,15 @@ if __name__ == '__main__':
     cfg_train["seed"] = args.seed
     cfg["env"]["numEnvs"] = args.num_envs
     cfg["env"]["test"] = args.play
+    # Recording-quality knob (opt-in): OBJDEX_REST_OFFSET=<meters> moves the
+    # hand shapes' contact equilibrium outside the collision surface so
+    # fingertips stop at the visual surface instead of ~1 cm inside it.
+    # Measured on notebook 08_03 (2026-08-24): checkpoints trained on stock
+    # physics DEPEND on that soft-contact sink to grip the 3 mm cover — with
+    # >=2 mm offset (or 16 solver iterations) play fails at step ~42. Only
+    # useful for finetuning toward penetration-free contact and then playing
+    # with the same value; hence default off.
+    cfg["env"]["play_rest_offset"] = float(os.environ.get("OBJDEX_REST_OFFSET", "0"))
     if args.object:
         cfg["env"]["used_training_objects"] = [args.object]
     if args.hand:
@@ -64,6 +73,12 @@ if __name__ == '__main__':
 
     if args.wrist_pred_path:
         cfg["env"]["wrist_pred_path"] = args.wrist_pred_path
+
+    if getattr(args, "fix_object_base", False):
+        cfg["env"]["fix_object_base"] = True
+
+    if getattr(args, "hide_right_hand", False):
+        cfg["env"]["hide_right_hand"] = True
 
     if args.hand_base_setback is not None:
         cfg["env"]["hand_base_setback"] = args.hand_base_setback

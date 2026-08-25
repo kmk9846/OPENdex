@@ -165,6 +165,12 @@ def load_trajectories(pattern: str) -> dict[str, dict[str, np.ndarray]]:
         if name is None:
             raise ValueError(f"Cannot parse trajectory id from {path}")
         data = np.load(path)
+        if "synthesized" in data.files and bool(data["synthesized"]):
+            # VIS-ONLY files (make_scaled_gt_npz.py): conditioning copied from
+            # another robot, wrist/contact not real retarget GT. Keep them out
+            # of both the train split and the holdout eval.
+            print(f"[train] skipping synthesized GT {Path(path).name} (vis-only)")
+            continue
         if not bool(data["valid"].all()):
             raise ValueError(f"{path} contains invalid frames")
         for key, shape in (

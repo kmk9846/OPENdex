@@ -79,6 +79,19 @@ ROBOTS = {
         "root_link": "palm",
         "wrist_link": "palm",
     },
+    "paxini": {
+        # PaXini DexH13 (4 fingers x 4 DOF, no pinky). Link names carry the
+        # side prefix, hence the ``{side}`` placeholders. Rooted at the palm
+        # (base_link/hand_link are fixed frames above it) so the token frame is
+        # the palm link; the GT export must place wrist_cano in the same link.
+        # Each finger carries fixed tactile-pad leaves besides ``*_tip``; the
+        # chain dedupe below keeps one chain per finger (the ``_tip`` leaf).
+        "right": REPO / "assets/urdf/xarm6_paxini/paxini/dexh13_hand_right_description.urdf",
+        "left": REPO / "assets/urdf/xarm6_paxini/paxini/dexh13_hand_left_description.urdf",
+        "root_link": "{side}_palm_link",
+        "wrist_link": "{side}_palm_link",
+        "tip_suffix": "_tip",
+    },
 }
 
 KEYPOSE_FRACTIONS = (0.0, 0.5, 1.0)
@@ -158,7 +171,7 @@ class HandTree:
             poses[edge["child"]] = local
         return poses
 
-    def finger_chains(self) -> list[dict]:
+    def finger_chains(self, tip_suffix: str | None = None) -> list[dict]:
         """Leaf paths that articulate: revolute edges root->leaf + leaf link."""
         parents = {}
         for parent, edge in self.edges:
@@ -180,8 +193,44 @@ class HandTree:
             revolute = [edge for edge in path if edge["axis"] is not None]
             if revolute:
                 chains.append({"leaf": leaf, "edges": path, "revolute": revolute})
+        chains = dedupe_chains(chains, tip_suffix)
         chains.sort(key=lambda chain: chain["revolute"][0]["name"])
         return chains
+
+
+def dedupe_chains(chains: list[dict], tip_suffix: str | None) -> list[dict]:
+    """One chain per articulated finger.
+
+    Hands with fixed sensor/pad links hanging off intermediate phalanges
+    (PaXini tactile pads) yield several leaves per finger. A chain whose
+    revolute-joint sequence is a strict prefix of another's is a side branch
+    and is dropped; among chains sharing the full joint sequence the leaf
+    ending in ``tip_suffix`` wins (else the first in sorted-leaf order).
+    Hands whose only leaves are fingertips (Allegro, Shadow) pass through
+    unchanged.
+    """
+    def joints(chain: dict) -> tuple:
+        return tuple(edge["name"] for edge in chain["revolute"])
+
+    kept: dict[tuple, dict] = {}
+    for chain in chains:
+        key = joints(chain)
+        current = kept.get(key)
+        prefer = current is None or (
+            tip_suffix is not None
+            and chain["leaf"].endswith(tip_suffix)
+            and not current["leaf"].endswith(tip_suffix)
+        )
+        if prefer:
+            kept[key] = chain
+    result = []
+    for key, chain in kept.items():
+        is_prefix = any(
+            other != key and other[: len(key)] == key for other in kept
+        )
+        if not is_prefix:
+            result.append(chain)
+    return result
 
 
 def chain_keypoints(
@@ -252,12 +301,18 @@ def sample_link_surface(
 
 
 def hand_tokens(urdf_path: Path, config: dict, side: str) -> tuple[np.ndarray, list[str], dict]:
+    # Link names may carry the hand side (PaXini: right_palm_link/left_palm_link).
+    config = dict(
+        config,
+        root_link=config["root_link"].format(side=side),
+        wrist_link=config["wrist_link"].format(side=side),
+    )
     tree = HandTree(urdf_path, config["root_link"])
     zero_poses = tree.link_poses({})
     if config["wrist_link"] not in zero_poses:
         raise KeyError(f"{urdf_path.name}: no link {config['wrist_link']!r}")
     wrist_inv = np.linalg.inv(zero_poses[config["wrist_link"]])
-    chains = tree.finger_chains()
+    chains = tree.finger_chains(config.get("tip_suffix"))
     if not chains:
         raise RuntimeError(f"{urdf_path.name}: no articulated finger chains")
     chain_links = {

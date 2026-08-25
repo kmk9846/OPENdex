@@ -208,6 +208,26 @@ def parse_sim_params(args, cfg, cfg_train):
     if "sim" in cfg:
         gymutil.parse_sim_config(cfg["sim"], sim_params)
 
+    # own_microwave's VHACD hulls x 2048 envs overflow the 8M contact-pair
+    # default the moment many envs make contact at once ("Contact buffer
+    # overflow detected, ... at least 8391914") and the overflow cascades into
+    # GPU illegal memory access. 16M costs a few hundred MB of VRAM and gives
+    # 2x headroom. ARCTIC objects keep the 8M default (matching the buffer the
+    # existing checkpoints were trained with).
+    # PaXini arms carry ~45% more collision shapes than Allegro (35 vs 24 per
+    # arm), so hand-vs-hull contact pairs scale past even the 16M buffer on
+    # many-hull ARCTIC objects: microwave's uncapped VHACD is 21 hulls, and
+    # 2048-env paxini runs on it died with GPU illegal-memory-access hours in
+    # (ep 2000-3000, 2026-08-23/24), exactly when the policy starts making
+    # sustained contact. Give paxini 32M (~+600MB VRAM); buffer capacity does
+    # not change physics, so checkpoints stay compatible.
+    if args.physics_engine == gymapi.SIM_PHYSX and getattr(args, "hand", None) == "paxini":
+        sim_params.physx.max_gpu_contact_pairs = 32 * 1024 * 1024
+    elif args.physics_engine == gymapi.SIM_PHYSX and (
+        getattr(args, "object", None) == "own_microwave"
+    ):
+        sim_params.physx.max_gpu_contact_pairs = 16 * 1024 * 1024
+
     # Override num_threads if passed on the command line
     if args.physics_engine == gymapi.SIM_PHYSX and args.num_threads > 0:
         sim_params.physx.num_threads = args.num_threads
@@ -452,7 +472,7 @@ def get_args(benchmark=False, use_rlg_config=False):
             "name": "--hand",
             "type": str,
             "default": "shadow",
-            "help": "dexterous hand type (only in ARCTIC)",
+            "help": "dexterous hand type: shadow | allegro | paxini (only in ARCTIC)",
         },
         {
             "name": "--enable_camera",
@@ -465,6 +485,24 @@ def get_args(benchmark=False, use_rlg_config=False):
             "type": str,
             "default": "01_01",
             "help": "dexterous hand type (only in ARCTIC)",
+        },
+        {
+            "name": "--hide_right_hand",
+            "action": "store_true",
+            "default": False,
+            "help": "draw the RIGHT arm+hand with no visual meshes (physics and "
+                    "observations unchanged) -- for left-hand-only rigs where "
+                    "the parked right arm is just visual clutter (only in ARCTIC)",
+        },
+        {
+            "name": "--fix_object_base",
+            "action": "store_true",
+            "default": False,
+            "help": "anchor the manipulated object's base link to the world "
+                    "(position AND rotation immovable, like furniture); the "
+                    "hinge joint still articulates and collisions stay on. Use "
+                    "for captured sequences whose object root pose is constant "
+                    "(only in ARCTIC)",
         },
         {
             "name": "--wrist_pred_path",

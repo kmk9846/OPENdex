@@ -7,6 +7,7 @@
 
 from matplotlib.pyplot import axis
 import numpy as np
+import math
 import os
 import random
 import torch
@@ -17,6 +18,34 @@ from utils.torch_jit_utils import *
 from tasks.hand_base.base_task import BaseTask
 from isaacgym import gymtorch
 from isaacgym import gymapi
+
+
+def strip_urdf_visuals(asset_root, relative_path):
+    """Write a visually-invisible copy of a URDF next to the original.
+
+    Each link's <visual> elements are replaced with a single sub-pixel sphere
+    (Isaac Gym renders the COLLISION geometry when a link has no visual at
+    all, so simply deleting them does not hide the actor). Collision, inertial
+    and joint definitions are untouched, so the asset's physics and
+    body/shape/DOF counts are identical to the original. Returns the copy's
+    asset-root-relative path.
+    """
+    import xml.etree.ElementTree as ET
+
+    source = os.path.join(asset_root, relative_path)
+    target_relative = relative_path[: -len(".urdf")] + "_novis.urdf"
+    target = os.path.join(asset_root, target_relative)
+    tree = ET.parse(source)
+    for link in tree.getroot().iter("link"):
+        replace = bool(link.findall("visual"))
+        for visual in link.findall("visual"):
+            link.remove(visual)
+        if replace:
+            visual = ET.SubElement(link, "visual")
+            geometry = ET.SubElement(visual, "geometry")
+            ET.SubElement(geometry, "sphere", {"radius": "0.0001"})
+    tree.write(target)
+    return target_relative
 
 
 class DexterousHandArctic(BaseTask):
@@ -160,13 +189,17 @@ class DexterousHandArctic(BaseTask):
             "phone": "arctic_assets/object_urdf/phone.urdf",
             "waffleiron": "arctic_assets/object_urdf/waffleiron.urdf",
             "espressomachine": "arctic_assets/object_urdf/espressomachine.urdf",
+            "own_microwave": "arctic_assets/object_urdf/own_microwave.urdf",
         }
 
         self.used_training_objects = self.cfg["env"]["used_training_objects"]
         self.used_hand_type = self.cfg["env"]["used_hand_type"]
-        # Both supported Allegro and Shadow assets use the same fixed-base
+        # The Allegro, Shadow and PaXini assets all use the same fixed-base
         # xArm6 chain as their first six movable joints.
-        self.is_xarm_hand = self.used_hand_type in ("allegro", "shadow")
+        self.is_xarm_hand = self.used_hand_type in ("allegro", "shadow", "paxini")
+        # PaXini DexH13 mirrors the Allegro layout (4 fingers x 4 DOF, 16 hand
+        # DOFs, tips [ff, mf, rf, th]) so it shares every Allegro code path.
+        self.is_allegro_like = self.used_hand_type in ("allegro", "paxini")
         self.traj_index = self.cfg["env"]["traj_index"]
         
         if self.used_training_objects[0] == "all":
@@ -199,7 +232,9 @@ class DexterousHandArctic(BaseTask):
         # The full-state tail stores one contact bit per rigid body. The
         # xArm6+Shadow assets have five more bodies per hand than the legacy
         # UR10+Shadow assets (40 instead of 35), hence ten extra channels.
-        full_state_size = 581 if self.used_hand_type == "shadow" else 571
+        # xArm6+PaXini has 42 bodies per arm (8 arm + 34 hand) -> 84 + 6 = 90
+        # contact channels after the 495-channel head (Shadow: 80 + 6 = 86).
+        full_state_size = {"shadow": 581, "paxini": 585}.get(self.used_hand_type, 571)
         self.num_obs_dict = {
             "full_state": full_state_size,
         }
@@ -232,7 +267,7 @@ class DexterousHandArctic(BaseTask):
 
         else:
             self.num_agents = 1
-            self.cfg["env"]["numActions"] = 44 if self.used_hand_type == "allegro" else 60
+            self.cfg["env"]["numActions"] = 44 if self.is_allegro_like else 60
 
         self.cfg["device_type"] = device_type
         self.cfg["device_id"] = device_id
@@ -365,6 +400,15 @@ class DexterousHandArctic(BaseTask):
             2.17681241,
         ]
         # allegro_right_arm_home = [-2.0247, -0.8700, -0.0715, -2.1296, 0.6553, 3.1416]
+        if self.used_hand_type == "paxini":
+            # PaXini-specific home: the LEFT arm's last joint (joint6, the
+            # flange roll) is turned 180 deg relative to the Allegro home so
+            # the DexH13 palm starts facing the other way; wrapped to
+            # (-pi, pi] to stay well inside the +-2pi joint limit.
+            allegro_left_arm_home = list(allegro_left_arm_home)
+            allegro_left_arm_home[5] = math.remainder(
+                allegro_left_arm_home[5] + math.pi, 2.0 * math.pi
+            )
 
         if self.is_xarm_hand:
             self.another_dexterous_hand_default_dof_pos[:] = tensor_clamp(
@@ -512,16 +556,18 @@ class DexterousHandArctic(BaseTask):
         if self.hand_base_rigid_body_index < 0 or self.another_hand_base_rigid_body_index < 0:
             raise RuntimeError("Could not resolve one or both hand base rigid bodies")
         if self.is_xarm_hand:
+            # The tracked wrist body: "wrist" for Allegro/Shadow, "palm_link"
+            # for PaXini (= hand_base_name in every case).
             self.right_allegro_wrist_index = self.gym.find_actor_rigid_body_index(
                 self.envs[0],
                 self.hand_actor_handles[0],
-                "wrist",
+                self.hand_base_name,
                 gymapi.DOMAIN_ENV,
             )
             self.left_allegro_wrist_index = self.gym.find_actor_rigid_body_index(
                 self.envs[0],
                 self.another_hand_actor_handles[0],
-                "wrist",
+                self.hand_base_name,
                 gymapi.DOMAIN_ENV,
             )
             if (
@@ -667,6 +713,9 @@ class DexterousHandArctic(BaseTask):
             arrays[f"{side}_quat"] = rot6d_columns_to_quat(
                 pred_wrist[:, offset + 3 : offset + 9]
             )
+        # Allegro priors predict the "wrist" body pose directly; PaXini priors
+        # predict the palm_link pose, which is exactly the tracked body
+        # (hand_base_name), so neither needs a conversion here.
         if self.used_hand_type == "shadow":
             # Shadow priors predict the PALM pose (the retarget-GT/embodiment-
             # token frame), but the tracker follows the URDF "wrist" body one
@@ -696,9 +745,9 @@ class DexterousHandArctic(BaseTask):
         # allegro/shadow retargets), so either robot's GT recovers the frame;
         # the shadow dir covers shadow-only trajectories.
         gt_dirs = [os.path.join(repo, "results/retarget_gt", object_name)]
-        if self.used_hand_type == "shadow":
+        if self.used_hand_type in ("shadow", "paxini"):
             gt_dirs.insert(
-                0, os.path.join(repo, "results/retarget_gt_shadow", object_name)
+                0, os.path.join(repo, f"results/retarget_gt_{self.used_hand_type}", object_name)
             )
         retarget_gt_candidates = [
             os.path.join(
@@ -935,11 +984,12 @@ class DexterousHandArctic(BaseTask):
             seed=271828,
         )
         hinge = parse_revolute_joint(urdf_path)
-        if (
-            np.linalg.norm(hinge["origin_xyz"]) > 1e-6
-            or np.linalg.norm(hinge["origin_rpy"]) > 1e-6
-        ):
-            raise ValueError("Contact targets assume a zero-origin hinge joint")
+        if np.linalg.norm(hinge["origin_rpy"]) > 1e-6:
+            raise ValueError("Contact targets assume an unrotated hinge joint origin")
+        # A translated hinge origin (e.g. own_microwave's door-corner axis) is
+        # composed into the door articulation: part-local door points transform
+        # as t + R(angle) @ p, matching rollout_data_utils.hinge_child_pose.
+        hinge_origin = np.asarray(hinge["origin_xyz"], dtype=np.float32)
         axis = np.asarray(hinge["axis"], dtype=np.float32) * float(
             hinge.get("direction", 1.0)
         )
@@ -966,6 +1016,9 @@ class DexterousHandArctic(BaseTask):
         self.contact_target_mask = torch.tensor(mask, device=self.device)
         self.contact_target_door = torch.tensor(door, device=self.device)
         self.contact_hinge_axis = to_torch(axis, dtype=torch.float, device=self.device)
+        self.contact_hinge_origin = to_torch(
+            hinge_origin, dtype=torch.float, device=self.device
+        )
         self.contact_frames = frame_count
 
         # Hand-centered BPS basis: two fibonacci-sphere shells fixed in the
@@ -1031,7 +1084,7 @@ class DexterousHandArctic(BaseTask):
         rotated = quat_apply(
             door_quat.unsqueeze(1).expand(-1, flat.shape[1], -1).reshape(-1, 4),
             flat.reshape(-1, 3),
-        ).view(num_envs, -1, 3)
+        ).view(num_envs, -1, 3) + self.contact_hinge_origin
         local = torch.where(door.reshape(num_envs, -1, 1), rotated, flat)
         world = quat_apply(
             self.object_rot.unsqueeze(1).expand(-1, local.shape[1], -1).reshape(-1, 4),
@@ -1059,7 +1112,7 @@ class DexterousHandArctic(BaseTask):
         finger_order = (
             ["ff", "lf", "mf", "rf", "th"]
             if self.used_hand_type == "shadow"
-            else ["ff", "mf", "rf", "th"]
+            else ["ff", "mf", "rf", "th"]  # allegro / paxini
         )
         probes = {
             side: torch.stack(
@@ -1201,7 +1254,12 @@ class DexterousHandArctic(BaseTask):
             object_asset_file = self.asset_files_dict[used_objects]
             object_asset_options = gymapi.AssetOptions()
             object_asset_options.density = 1000
-            object_asset_options.fix_base_link = False
+            # --fix_object_base: anchor the base link to the world (constant
+            # captured root pose); the hinge DOF still articulates and the
+            # reset's root-state writes become physical no-ops at the same pose.
+            object_asset_options.fix_base_link = bool(
+                self.cfg["env"].get("fix_object_base", False)
+            )
             object_asset_options.flip_visual_attachments = False
             object_asset_options.collapse_fixed_joints = True
             object_asset_options.disable_gravity = self.disable_collisions
@@ -1213,7 +1271,30 @@ class DexterousHandArctic(BaseTask):
             object_asset_options.vhacd_enabled = True
             object_asset_options.vhacd_params = gymapi.VhacdParams()
             object_asset_options.vhacd_params.resolution = 100000
-            
+            # Cap the decomposition for own_microwave only: the default (64)
+            # let it shatter into 24 hulls, and hands-vs-hulls contact pairs at
+            # 2048 envs then exhaust GPU memory mid-training
+            # (PxgCudaDeviceMemoryAllocator fail ... Result = 2 -> illegal
+            # memory access). A dozen hulls is plenty for a box-with-door
+            # shape. ARCTIC objects keep the default so collision geometry
+            # matches previously trained checkpoints.
+            if used_objects == "own_microwave":
+                object_asset_options.vhacd_params.max_convex_hulls = 12
+            # paxini + ARCTIC microwave hits the same failure at 21 hulls: the
+            # xarm6+DexH13 arm has 35 collision shapes, and hands-vs-hulls
+            # contact pairs blow past even a 32M pair buffer's solver memory.
+            # The cap must not leak into shadow/allegro runs, but the VHACD
+            # cache (~/.isaacgym/vhacd) is keyed by mesh path alone — so the
+            # capped decomposition loads from a path-distinct asset copy
+            # (microwave_paxini.urdf -> object_vtemplates/microwave_paxini/).
+            # Goal/predict assets below keep the stock file (no VHACD there).
+            # max_convex_hulls is per collision mesh (bottom + top), so 12
+            # would still yield ~20 hulls; 4 gives 8 total, and a flat door +
+            # box body lose nothing the door-opening task touches.
+            if used_objects == "microwave" and self.used_hand_type == "paxini":
+                object_asset_file = "arctic_assets/object_urdf/microwave_paxini.urdf"
+                object_asset_options.vhacd_params.max_convex_hulls = 4
+
             self.object_asset = self.gym.load_asset(
                 self.sim, asset_root, object_asset_file, object_asset_options
             )
@@ -1273,6 +1354,22 @@ class DexterousHandArctic(BaseTask):
             self.hand_fingertip_offset = 0.02
             self.hand_base_offset = 0.0
 
+        elif self.used_hand_type == "paxini":
+            # xArm6 + PaXini DexH13 (make_xarm6_paxini_urdf.py). The tracked
+            # body is palm_link = the wrist frame of the paxini retarget GT and
+            # embodiment tokens, so prior predictions map onto it 1:1.
+            dexterous_hand_asset_file = "urdf/xarm6_paxini/xarm6/xarm6_paxini_right.urdf"
+            dexterous_hand_another_asset_file = "urdf/xarm6_paxini/xarm6/xarm6_paxini_left.urdf"
+            self.hand_base_name = "palm_link"
+            self.hand_fingertip_names = [
+                "index_tip",
+                "middle_tip",
+                "ring_tip",
+                "thumb_tip",
+            ]
+            self.hand_fingertip_offset = 0.0  # *_tip links already sit on the pad
+            self.hand_base_offset = 0.0
+
         elif self.used_hand_type == "schunk":
             dexterous_hand_asset_file = "urdf/shadow_hand_description/ur10e_schunkhand_right_digital_twin.urdf"
             dexterous_hand_another_asset_file = "urdf/shadow_hand_description/ur10e_schunkhand_left_digital_twin.urdf"
@@ -1289,7 +1386,7 @@ class DexterousHandArctic(BaseTask):
 
         else:
             raise Exception(
-        "Unrecognized hand type!\Hand type should be one of: [shadow, dexterous, schunk, ability]"
+        "Unrecognized hand type! Hand type should be one of: [shadow, allegro, paxini, schunk, ability]"
     )
         # load shadow hand_ asset
         asset_options = gymapi.AssetOptions()
@@ -1305,6 +1402,15 @@ class DexterousHandArctic(BaseTask):
         if self.physics_engine == gymapi.SIM_PHYSX:
             asset_options.use_physx_armature = True
         asset_options.default_dof_drive_mode = gymapi.DOF_MODE_POS
+        if self.cfg["env"].get("hide_right_hand", False):
+            # Swap the RIGHT arm+hand URDF for an auto-generated copy with every
+            # <visual> element stripped: collision, inertia, joints and DOF/body
+            # counts are untouched, so the physics and all tensor indexing stay
+            # identical -- the actor just draws nothing (left-hand-only rigs).
+            dexterous_hand_asset_file = strip_urdf_visuals(
+                asset_root, dexterous_hand_asset_file
+            )
+            print(f"[hide_right_hand] right arm drawn from {dexterous_hand_asset_file}")
         dexterous_hand_asset = self.gym.load_asset(
             self.sim, asset_root, dexterous_hand_asset_file, asset_options
         )
@@ -1328,7 +1434,7 @@ class DexterousHandArctic(BaseTask):
             if body_names != another_body_names or dof_names != another_dof_names:
                 raise RuntimeError("Left/right xArm hand assets have different body or DOF layouts")
             body_dict = self.gym.get_asset_rigid_body_dict(dexterous_hand_asset)
-            expected_dofs = 22 if self.used_hand_type == "allegro" else 30
+            expected_dofs = 22 if self.is_allegro_like else 30
             if self.num_dexterous_hand_dofs != expected_dofs:
                 raise RuntimeError(
                     f"Expected xArm6+{self.used_hand_type} to have "
@@ -1408,7 +1514,7 @@ class DexterousHandArctic(BaseTask):
                     dexterous_hand_another_dof_props['velocity'][i] = 4
 
             else:
-                if self.used_hand_type == "allegro":
+                if self.is_allegro_like:
                     dexterous_hand_dof_props['velocity'][i] = min(
                         dexterous_hand_dof_props['velocity'][i], 3.14
                     )
@@ -1716,6 +1822,20 @@ class DexterousHandArctic(BaseTask):
         object_start_pose = gymapi.Transform()
         object_start_pose.p = gymapi.Vec3(0, -0.25, 0)
         object_start_pose.r = gymapi.Quat().from_euler_zyx(0, 0, 0.0)
+        if self.cfg["env"].get("fix_object_base", False):
+            # A fixed-base actor keeps its CREATION pose forever -- the reset's
+            # root-state teleports become no-ops -- so it must be created at the
+            # trajectory's (constant) root pose rather than the placeholder the
+            # free-base path teleports away from.
+            first = self.obj_params[0, 0]
+            quat = self.obj_rot_quat[0, 0]
+            object_start_pose.p = gymapi.Vec3(*[float(v) for v in first[4:7]])
+            object_start_pose.r = gymapi.Quat(*[float(v) for v in quat])
+            print(
+                f"[fix_object_base] object anchored at p=({first[4]:.3f}, "
+                f"{first[5]:.3f}, {first[6]:.3f}), quat=({quat[0]:.3f}, "
+                f"{quat[1]:.3f}, {quat[2]:.3f}, {quat[3]:.3f})"
+            )
 
         self.goal_displacement = gymapi.Vec3(-0.0, 0.0, 0.0)
         self.goal_displacement_tensor = to_torch(
@@ -1723,7 +1843,11 @@ class DexterousHandArctic(BaseTask):
             device=self.device,
         )
         goal_start_pose = gymapi.Transform()
-        goal_start_pose.p = object_start_pose.p + self.goal_displacement
+        # The goal/predict-goal ghosts are fixed-base and keep their creation
+        # pose; park them at the free-base path's placeholder (inside the
+        # table, invisible) rather than inheriting the fix_object_base
+        # override, which would leave a grey object copy standing in view.
+        goal_start_pose.p = gymapi.Vec3(0, -0.25, 0) + self.goal_displacement
 
         goal_start_pose.p.z -= 0.0
 
@@ -1745,7 +1869,7 @@ class DexterousHandArctic(BaseTask):
 
         # create support box asset
         support_box_dims = gymapi.Vec3(0.15, 0.15, 0.20)
-        if self.used_training_objects[0] in ["microwave", "notebook", "espressomachine"]:
+        if self.used_training_objects[0] in ["microwave", "own_microwave", "notebook", "espressomachine"]:
             # Microwave footprint is roughly 24 x 28 cm in ARCTIC.
             support_box_dims = gymapi.Vec3(0.30, 0.30, 0.20)
         # if self.used_training_objects[0] == "notebook":
@@ -1809,7 +1933,7 @@ class DexterousHandArctic(BaseTask):
             support_box_pose.p = gymapi.Vec3(0.1, -0.10, 0.5 * (2 * table_dims.z + support_box_dims.z))
         # if self.used_training_objects[0] in ["espressomachine", "microwave"]:
         #     support_box_pose.p = gymapi.Vec3(0.1, -0.10, 0.5 * (2 * table_dims.z + support_box_dims.z))
-        if self.used_training_objects[0] in ["espressomachine", "microwave"]:
+        if self.used_training_objects[0] in ["espressomachine", "microwave", "own_microwave"]:
             support_box_pose.p = gymapi.Vec3(
                 0.1,
                 -0.20,
@@ -1825,8 +1949,50 @@ class DexterousHandArctic(BaseTask):
         support_box_pose.r = gymapi.Quat().from_euler_zyx(-0, 0, 0.0)
 
         # compute aggregate size
-        max_agg_bodies = self.num_dexterous_hand_bodies * 2 + 2 + 50
-        max_agg_shapes = self.num_dexterous_hand_shapes * 2 + 2 + 50
+        # PaXini: 42 bodies / 35 shapes per arm (vs 31/24 Allegro) exhaust the
+        # legacy "+2 +50" constants below once the ARCTIC object's VHACD hulls
+        # are added, which overflows the declared aggregate and dies mid-run
+        # with GPU illegal-memory-access (seen 2026-08-23). No PaXini
+        # checkpoints predate this, so count real assets for it as well.
+        if (
+            self.used_training_objects[0] == "own_microwave"
+            or self.used_hand_type == "paxini"
+        ):
+            # The object contributes far more than the "2" the constant formula
+            # below assumes: its VHACD decomposition can be dozens of convex
+            # shapes per link (own_microwave overflows the +50 slack, PhysX
+            # prints "User aggregate size exceeded" and the GPU pipeline later
+            # dies with illegal-memory-access kernel failures). Count the
+            # actual assets: object + goal + predict_goal copies, table,
+            # support box.
+            object_assets = self.object_asset_dict[self.used_training_objects[0]]
+            object_bodies = sum(
+                self.gym.get_asset_rigid_body_count(a) for a in object_assets.values()
+            )
+            object_shapes = sum(
+                self.gym.get_asset_rigid_shape_count(a) for a in object_assets.values()
+            )
+            max_agg_bodies = self.num_dexterous_hand_bodies * 2 + object_bodies + 2 + 50
+            max_agg_shapes = self.num_dexterous_hand_shapes * 2 + object_shapes + 2 + 50
+            print(f"[aggregate] object bodies {object_bodies}, shapes {object_shapes} -> "
+                  f"max_agg_bodies {max_agg_bodies}, max_agg_shapes {max_agg_shapes}")
+            # Isaac Gym's GPU pipeline corrupts the heap when an aggregate this
+            # big is actually created (empirical: own_microwave's 72 VHACD
+            # shapes push the aggregate to 184 shapes -> "corrupted size vs.
+            # prev_size" abort at env creation; declaring less instead silently
+            # overflows and dies later with GPU illegal-memory-access).
+            # Aggregates are only a broadphase optimisation, so past the safe
+            # size just build without them.
+            if self.aggregate_mode >= 1 and max_agg_shapes > 128:
+                print(f"[aggregate] {max_agg_shapes} shapes exceeds the GPU-safe "
+                      f"aggregate size; disabling aggregates for this scene")
+                self.aggregate_mode = 0
+        else:
+            # ARCTIC objects: keep the original constants so scene construction
+            # (and hence physics behaviour) matches previously trained
+            # checkpoints exactly.
+            max_agg_bodies = self.num_dexterous_hand_bodies * 2 + 2 + 50
+            max_agg_shapes = self.num_dexterous_hand_shapes * 2 + 2 + 50
 
         self.dexterous_hands = []
         self.hand_actor_handles = []
@@ -1926,6 +2092,28 @@ class DexterousHandArctic(BaseTask):
 
             self.gym.enable_actor_dof_force_sensors(env_ptr, dexterous_hand_actor)
             self.gym.enable_actor_dof_force_sensors(env_ptr, dexterous_hand_another_actor)
+
+            # Play-only recording knob (cfg set by train_rlgames/play_stochastic
+            # under --play): a positive rest_offset on the hand shapes moves
+            # the contact equilibrium that far outside the collision surface,
+            # so fingertips no longer sink ~1 cm in and visibly pierce thin
+            # parts (notebook's cover is ~3 mm). Hand-side only — offsetting
+            # the object instead would also float it above the table.
+            play_rest_offset = float(self.cfg["env"].get("play_rest_offset", 0.0))
+            if play_rest_offset > 0.0:
+                for hand_actor in (dexterous_hand_actor, dexterous_hand_another_actor):
+                    hand_shape_props = self.gym.get_actor_rigid_shape_properties(
+                        env_ptr, hand_actor
+                    )
+                    for hand_shape_prop in hand_shape_props:
+                        hand_shape_prop.rest_offset = play_rest_offset
+                        # PhysX requires contact_offset > rest_offset.
+                        hand_shape_prop.contact_offset = max(
+                            hand_shape_prop.contact_offset, 2.0 * play_rest_offset
+                        )
+                    self.gym.set_actor_rigid_shape_properties(
+                        env_ptr, hand_actor, hand_shape_props
+                    )
             
             # add object
             index = i % len(self.obj_name_seq)
@@ -2479,7 +2667,7 @@ class DexterousHandArctic(BaseTask):
             self.left_hand_rf_state = self.rigid_body_states[:, self.hand_fingertip_index[3] + self.num_dexterous_hand_bodies, 0:13]
             self.left_hand_th_state = self.rigid_body_states[:, self.hand_fingertip_index[4] + self.num_dexterous_hand_bodies, 0:13]
 
-        elif self.used_hand_type == "allegro":
+        elif self.is_allegro_like:
             self.dexterous_right_hand_pos = self.dexterous_right_hand_pos + quat_apply(self.dexterous_right_hand_rot, to_torch([0, 1, 0], device=self.device).repeat(self.num_envs, 1) * self.hand_base_offset).clone()
             a = quaternion_to_rotation_matrix(self.dexterous_right_hand_rot)
             c = a @ self.r2
@@ -2659,7 +2847,7 @@ class DexterousHandArctic(BaseTask):
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 8 : self.index_after_future_frame+1 + 13 * 9] = self.right_hand_rf_state
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 9 : self.index_after_future_frame+1 + 13 * 10] = self.right_hand_th_state
             
-        elif self.used_hand_type == "allegro":
+        elif self.is_allegro_like:
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 0 : self.index_after_future_frame+1 + 13 * 1] = self.left_hand_ff_state
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 1 : self.index_after_future_frame+1 + 13 * 2] = self.left_hand_lf_state
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 3 : self.index_after_future_frame+1 + 13 * 4] = self.left_hand_rf_state

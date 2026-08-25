@@ -95,6 +95,24 @@ BASE_TO_WRIST = np.eye(4)
 BASE_TO_WRIST[2, 3] = -0.095
 IDENTITY_POSE = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 SHADOW_ROOT = ASSETS_ROOT / "urdf/shadow_hand"
+PAXINI_ROOT = ASSETS_ROOT / "urdf/xarm6_paxini/paxini"
+
+
+def strip_link_visuals(hand_root: Path, urdf_name: str, links: tuple) -> str:
+    """Copy of the URDF with the given links' <visual> elements removed.
+
+    Written next to the source so relative mesh paths keep resolving; the
+    kinematics/collision structure is untouched (the viewer is kinematic
+    anyway) so DOF/body indexing stays identical.
+    """
+    root = ET.parse(hand_root / urdf_name).getroot()
+    for link in root.findall("link"):
+        if link.get("name") in links:
+            for visual in link.findall("visual"):
+                link.remove(visual)
+    out_name = Path(urdf_name).stem + "__no_" + "_".join(links) + ".urdf"
+    ET.ElementTree(root).write(hand_root / out_name)
+    return out_name
 
 
 def fixed_chain_transform(urdf_path: Path, target_link: str) -> np.ndarray:
@@ -128,9 +146,25 @@ ROBOT_VIS = {
         "gt_dir": REPO / "results/retarget_gt_shadow",
         "hand_root": SHADOW_ROOT,
         "urdfs": {"right": "shadow_hand_right.urdf", "left": "shadow_hand_left.urdf"},
+        # 피규어용: 손목 아래로 늘어지는 forearm 원통은 그리지 않는다 (팔이
+        # 아니라 예측 손 자세가 주인공). 물리/링크 구조는 그대로.
+        "hide_link_visuals": ("forearm",),
         "dofs": 24,
         "base_to_wrist": lambda side: fixed_chain_transform(
             SHADOW_ROOT / f"shadow_hand_{side}.urdf", "palm"
+        ),
+    },
+    "paxini": {
+        "gt_dir": REPO / "results/retarget_gt_paxini",
+        "hand_root": PAXINI_ROOT,
+        "urdfs": {
+            "right": "dexh13_hand_right_description.urdf",
+            "left": "dexh13_hand_left_description.urdf",
+        },
+        "dofs": 16,
+        # Prediction/GT frame is the palm link (fixed below base_link).
+        "base_to_wrist": lambda side: fixed_chain_transform(
+            PAXINI_ROOT / f"dexh13_hand_{side}_description.urdf", f"{side}_palm_link"
         ),
     },
 }
@@ -187,6 +221,24 @@ def parse_options() -> argparse.Namespace:
     )
     parser.add_argument("--hide-gt", action="store_true", help="hide GT wrist triads")
     parser.add_argument("--hide-heatmap", action="store_true")
+    parser.add_argument(
+        "--hands", choices=("both", "left", "right"), default="both",
+        help="which hand(s) to draw -- mesh AND triads. 'left' hides everything "
+             "right-handed (e.g. a left-only environment where the pred file's "
+             "right channels are conditioning filler)",
+    )
+    parser.add_argument(
+        "--hide-robot", action="store_true",
+        help="skip the hand mesh actors but keep the wrist triads, so the viewer "
+             "shows only triads (+ the map). Combine with --triads pred to look "
+             "at the PREDICTED wrist frames over the heatmap alone",
+    )
+    parser.add_argument(
+        "--triads", choices=("gt", "pred", "both"), default="gt",
+        help="which wrist frames get an RGB axis triad: the retarget-GT wrist "
+             "(default; on a zero-shot capture this is the residual-zero seed), "
+             "the model's predicted wrist, or both",
+    )
     parser.add_argument(
         "--hide-object", action="store_true",
         help="hide the object mesh actor (e.g. a floating point cloud with no surface)",
@@ -660,7 +712,13 @@ def build_dense_heatmap(
 
 def main() -> None:
     options = parse_options()
-    robot = ROBOT_VIS[options.robot]
+    robot = dict(ROBOT_VIS[options.robot])
+    hidden_links = robot.get("hide_link_visuals")
+    if hidden_links:
+        robot["urdfs"] = {
+            side: strip_link_visuals(robot["hand_root"], name, hidden_links)
+            for side, name in robot["urdfs"].items()
+        }
     key = f"{options.object}_{options.traj}"
     run_dir = OUT_ROOT / "runs" / options.run
     # Multi-robot runs prefix predictions per bank; single-robot runs and
@@ -756,14 +814,17 @@ def main() -> None:
         else None
     )
     # --show map: 손 액터를 아예 만들지 않아 뷰어에 물체+컨택트 맵만 남는다.
+    drawn_sides = {
+        "both": ("left", "right"), "left": ("left",), "right": ("right",)
+    }[options.hands]
     hands = (
         {
             side: create_actor(
                 gym, sim, env, robot["hand_root"], robot["urdfs"][side], f"pred_{side}"
             )
-            for side in ("right", "left")
+            for side in drawn_sides
         }
-        if show_robot
+        if show_robot and not options.hide_robot
         else {}
     )
     # Fingers are held flat: only the predicted wrist pose is being inspected.
@@ -925,15 +986,18 @@ def main() -> None:
                 set_actor_dofs(gym, env, obj_actor, np.array([door[frame]], np.float32))
             gym.clear_lines(viewer)
             if show_robot:
-                for side in ("left", "right"):
+                for side in drawn_sides:
                     pred_world = world_from_obj @ wrist9_matrix(pred_wrist[frame, HAND_SLICES[side]])
-                    set_actor_root(
-                        gym, env, hands[side], pred_world @ np.linalg.inv(base_to_wrist[side])
-                    )
-                    set_actor_dofs(gym, env, hands[side], zero_fingers)
-                    if not options.hide_gt:
+                    if side in hands:
+                        set_actor_root(
+                            gym, env, hands[side], pred_world @ np.linalg.inv(base_to_wrist[side])
+                        )
+                        set_actor_dofs(gym, env, hands[side], zero_fingers)
+                    if not options.hide_gt and options.triads in ("gt", "both"):
                         gt_world = world_from_obj @ wrist9_matrix(gt_wrist[frame, HAND_SLICES[side]])
                         add_axes(gym, viewer, env, gt_world, axis_size, axis_width, axis_ring)
+                    if options.triads in ("pred", "both"):
+                        add_axes(gym, viewer, env, pred_world, axis_size, axis_width, axis_ring)
             if heatmap_frames is not None:
                 dense_points, dense_colors = heatmap_frames[frame]
                 if len(dense_points):

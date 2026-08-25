@@ -22,11 +22,12 @@ needs no rollout data at all:
 
 Any ARCTIC object works as long as it has ``assets/<object>/s<traj>/*_{left,
 right}.npz`` retargets, an ``arctic_assets/object_urdf/<object>.urdf`` with
-``bottom``/``top`` links and one revolute joint, and a BimArt mesh-dict entry
-(all 11 ARCTIC objects qualify).
-* ``obj_cano_bps`` (500, 1024, 3): ``contact_pts`` mapped through the BimArt
-  unit-sphere normalisation (same centroid/scale as the rollout export).
-* ``obj_state`` (500, 7): BimArt layout [articulation, base rotvec3, trans3].
+``bottom``/``top`` links and one revolute joint, and a centroid/scale entry in
+``assets/arctic_assets/object_cano_stats.json`` (all 11 ARCTIC objects plus
+own_microwave qualify; custom objects may reuse their category's constants).
+* ``obj_cano_bps`` (500, 1024, 3): ``contact_pts`` mapped through the unit-sphere
+  normalisation (same centroid/scale as the rollout export).
+* ``obj_state`` (500, 7): layout [articulation, base rotvec3, trans3].
 * ``valid`` (500,): all-finite flags.
 
 Timeline: the deployment tracking loop steps the x2-upsampled replay sequence
@@ -49,6 +50,7 @@ holdout names match across robots in the multi-robot trainer.
 Run (objdex env):
     python export_retarget_wristcontact_gt.py --object all
     python export_retarget_wristcontact_gt.py --object all --robot shadow
+    python export_retarget_wristcontact_gt.py --object all --robot paxini
 """
 
 from __future__ import annotations
@@ -81,9 +83,7 @@ REPO = Path(__file__).resolve().parents[1]
 RIGHT_URDF = REPO / "assets/urdf/xarm6_allegro/xarm6/xarm6_allegro_right.urdf"
 LEFT_URDF = REPO / "assets/urdf/xarm6_allegro/xarm6/xarm6_allegro_left.urdf"
 OBJECT_URDF_DIR = REPO / "assets/arctic_assets/object_urdf"
-BIMART_MESH_DICT = Path(
-    "/home/david/ICRA_2026/BimArt/assets/mesh_dict_unit_sphere_085_no_recenter.npy"
-)
+CANO_STATS_JSON = REPO / "assets/arctic_assets/object_cano_stats.json"
 # Optional consistency anchors from the 04_01 robot rollout (checked if present).
 ROLLOUT_DIR = REPO / "dexteroushandenvs/results/rollout_data"
 
@@ -120,6 +120,23 @@ ROBOTS = {
         "surface_root": "palm",
         "assets_root": REPO / "assets/retarget/shadow",
         "output_root": REPO / "dexteroushandenvs/results/retarget_gt_shadow",
+    },
+    "paxini": {
+        # PaXini DexH13: 4 fingers x 4 DOF = 16 revolute joints, no pinky.
+        # Base = URDF root ``base_link`` (the Drake floating base of the
+        # retargeter), joints in URDF document order (index, middle, ring,
+        # thumb; joint_0..3 each) — confirm via fk_vs_keypoints in the report
+        # (expect ~0mm like Shadow). Link names carry the side prefix, hence
+        # the ``{side}`` placeholder. wrist_cano = palm link = token frame
+        # (export_robot_structure_tokens.py ROBOTS["paxini"]).
+        "left_urdf": REPO / "assets/urdf/xarm6_paxini/paxini/dexh13_hand_left_description.urdf",
+        "right_urdf": REPO / "assets/urdf/xarm6_paxini/paxini/dexh13_hand_right_description.urdf",
+        "dof": 16,
+        "root_link": "base_link",
+        "wrist_link": "{side}_palm_link",
+        "surface_root": "base_link",
+        "assets_root": REPO / "assets/retarget/paxini",
+        "output_root": REPO / "dexteroushandenvs/results/retarget_gt_paxini",
     },
 }
 
@@ -411,7 +428,7 @@ def export_trajectory(
         if "wrist_link" in robot:
             # Articulated wrist chain (Shadow WRJ1/2): the target frame is the
             # FK pose of the wrist link, matching the embodiment-token frame.
-            wrist = link_poses[robot["wrist_link"]].copy()
+            wrist = link_poses[robot["wrist_link"].format(side=side)].copy()
         else:
             wrist = base_mats.copy()
             wrist[:, :3, 3] += np.einsum("fij,j->fi", base_mats[:, :3, :3], WRIST_OFFSET)
@@ -512,7 +529,7 @@ def export_object(
 
     if object_name not in mesh_dict:
         raise KeyError(
-            f"{object_name!r} is not in {BIMART_MESH_DICT.name}; "
+            f"{object_name!r} is not in {CANO_STATS_JSON.name}; "
             f"available: {sorted(mesh_dict)}"
         )
     mesh = mesh_dict[object_name]
@@ -581,13 +598,15 @@ def main() -> None:
         selectors = {side: CONTACT_LINK_SELECTOR for side in ("left", "right")}
     else:
         fks = {
-            side: GenericHandFK(robot[f"{side}_urdf"], robot["root_link"], robot["dof"])
+            side: GenericHandFK(
+                robot[f"{side}_urdf"], robot["root_link"].format(side=side), robot["dof"]
+            )
             for side in ("left", "right")
         }
         selectors = {
             side: (
                 lambda name, links=descendant_links(
-                    robot[f"{side}_urdf"], robot["surface_root"]
+                    robot[f"{side}_urdf"], robot["surface_root"].format(side=side)
                 ): name in links
             )
             for side in ("left", "right")
@@ -607,7 +626,7 @@ def main() -> None:
         for side in ("left", "right"):
             if hand_samples[side].allocations != meta["contact"][f"{side}_allocations"]:
                 raise AssertionError(f"{side} hand allocations diverged from the rollout")
-    mesh_dict = np.load(BIMART_MESH_DICT, allow_pickle=True).item()
+    mesh_dict = json.loads(CANO_STATS_JSON.read_text())
 
     total = 0
     for object_name in objects:

@@ -71,6 +71,10 @@ def main():
     cfg["env"]["used_training_objects"] = [args.object or "box"]
     cfg["env"]["used_hand_type"] = args.hand
     cfg["env"]["traj_index"] = args.traj_index
+    if getattr(args, "hide_right_hand", False):
+        cfg["env"]["hide_right_hand"] = True
+    if getattr(args, "fix_object_base", False):
+        cfg["env"]["fix_object_base"] = True
     if args.wrist_pred_path:
         # Replace the ARCTIC/MANO wrist targets with a direct prediction so the
         # simulated Allegro arms track the predicted wrist poses instead.

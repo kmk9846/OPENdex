@@ -9,7 +9,7 @@ at inference is reconstructible from the existing GT pair plus the scaled URDF.
   * ``obj_state``   copied verbatim -- object pose and hinge angle are size-independent
   * ``contact_pts`` re-sampled from the SCALED urdf, articulated with the copied hinge
                     angle (verified to reproduce the original to 6e-8 at scale 1.0)
-  * ``obj_cano_bps`` ``(contact_pts - centroid) * scale`` with the ORIGINAL BimArt
+  * ``obj_cano_bps`` ``(contact_pts - centroid) * scale`` with the ORIGINAL per-category
                     constants of the unscaled object. They are per-category constants,
                     not per-instance, so keeping them is what lets the size change
                     actually reach the model instead of being normalised away.
@@ -57,9 +57,7 @@ from rollout_data_utils import (
 REPO = Path(__file__).resolve().parents[1]
 GT_ROOT = REPO / "dexteroushandenvs/results/retarget_gt"
 OBJECT_URDF_DIR = REPO / "assets/arctic_assets/object_urdf"
-BIMART_MESH_DICT = Path(
-    "/home/david/ICRA_2026/BimArt/assets/mesh_dict_unit_sphere_085_no_recenter.npy"
-)
+CANO_STATS_JSON = REPO / "assets/arctic_assets/object_cano_stats.json"
 OBJECT_SAMPLE_SEED = 271828  # must match export_retarget_wristcontact_gt.py
 IDENTITY_POSE = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 # human_kp_cano packs (T, 2, 21, 3) as (T, 126), left hand first; wrist_cano packs
@@ -150,7 +148,8 @@ def main():
             samples.points, samples.labels, IDENTITY_POSE, door_pose
         )
 
-    mesh = np.load(BIMART_MESH_DICT, allow_pickle=True).item()[args.object]
+    import json
+    mesh = json.loads(CANO_STATS_JSON.read_text())[args.object]
     centroid = np.asarray(mesh["centroid"], dtype=np.float32)
     mesh_scale = float(mesh["scale"])
     obj_cano_bps = ((contact_pts - centroid) * mesh_scale).astype(np.float32)

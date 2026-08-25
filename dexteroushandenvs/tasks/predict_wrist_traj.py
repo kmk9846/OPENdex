@@ -50,7 +50,7 @@ from train_wrist_retarget import (
     procrustes_anchor,
 )
 
-GT_ROOTS = ("results/retarget_gt", "results/retarget_gt_shadow")
+GT_ROOTS = ("results/retarget_gt", "results/retarget_gt_shadow", "results/retarget_gt_paxini")
 
 
 def find_conditioning(object_name: str, traj: str) -> Path:
