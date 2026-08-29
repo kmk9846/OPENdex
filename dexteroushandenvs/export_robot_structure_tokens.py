@@ -92,6 +92,16 @@ ROBOTS = {
         "wrist_link": "{side}_palm_link",
         "tip_suffix": "_tip",
     },
+    "xhand": {
+        # XHand: 5 fingers, 12 DOF (thumb/index 3, mid/ring/pinky 2). Root =
+        # palm = ``{side}_hand_link`` (also the URDF root / retarget base).
+        # Fixed ``*back_link`` cosmetic leaves are collapsed by dedupe_chains.
+        "right": REPO / "assets/urdf/xhand/xhand_right_hand.urdf",
+        "left": REPO / "assets/urdf/xhand/xhand_left_hand.urdf",
+        "root_link": "{side}_hand_link",
+        "wrist_link": "{side}_hand_link",
+        "tip_suffix": "_tip",
+    },
 }
 
 KEYPOSE_FRACTIONS = (0.0, 0.5, 1.0)

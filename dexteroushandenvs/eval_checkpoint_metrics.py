@@ -105,7 +105,7 @@ def step_contact_error(task):
     # Mirror _update_contact_targets: shadow adds the little finger.
     finger_order = (
         ["ff", "lf", "mf", "rf", "th"]
-        if task.used_hand_type == "shadow"
+        if task.used_hand_type in ("shadow", "xhand")
         else ["ff", "mf", "rf", "th"]
     )
     probes = {

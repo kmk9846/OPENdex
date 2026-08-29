@@ -228,6 +228,31 @@ def parse_sim_params(args, cfg, cfg_train):
     ):
         sim_params.physx.max_gpu_contact_pairs = 16 * 1024 * 1024
 
+    # --stiff_contact: PhysGraph-style solver (theirs: 20 iters, offset 0.002;
+    # see /home/david/PhysGraph physgraph_envs/lib/envs/core/sim_config.py).
+    # 16 iterations measured on notebook 08_03 paxini: max probe depth drops
+    # from +1.2 cm (pierces the 3 mm cover visually) to -0.25 cm (no
+    # penetration). Applied after the cfg["sim"] yaml merge so it wins over
+    # the yaml's 8 iterations / 0.02 offset.
+    if args.physics_engine == gymapi.SIM_PHYSX and (
+        getattr(args, "stiff_contact", False)
+        or getattr(args, "stiff_contact_20", False)
+    ):
+        # --stiff_contact_20: 20 iterations (PhysGraph main config) — 16 still
+        # leaves ~1.2 cm residual thumb penetration in pinch grips (the thumb
+        # opposes all other fingers' force between the notebook's two hulls).
+        sim_params.physx.num_position_iterations = (
+            20 if getattr(args, "stiff_contact_20", False) else 16
+        )
+        sim_params.physx.contact_offset = 0.005
+        # The yaml's 10000 m/s depenetration cap is effectively unlimited:
+        # with the tighter contact offset, an occasional deep interpenetration
+        # gets resolved by ejecting the body at absurd speed, and with
+        # --disable_early_reset the diverged episode then racks up reward
+        # ~-1e8 (observed notebook finetune 2026-08-24), destroying the
+        # critic. 5 m/s bounds the ejection without affecting normal contact.
+        sim_params.physx.max_depenetration_velocity = 5.0
+
     # Override num_threads if passed on the command line
     if args.physics_engine == gymapi.SIM_PHYSX and args.num_threads > 0:
         sim_params.physx.num_threads = args.num_threads
@@ -346,6 +371,39 @@ def get_args(benchmark=False, use_rlg_config=False):
             "action": "store_true",
             "default": False,
             "help": "Cheaper physics (substeps=1, 4 solver iterations) for smoother viewer playback; dynamics differ slightly from training, so do not use for eval numbers",
+        },
+        {
+            "name": "--stiff_contact",
+            "action": "store_true",
+            "default": False,
+            "help": "PhysGraph-style stiff contact (position iterations 8->16, "
+                    "contact_offset 0.02->0.005): fingertips stop at the surface "
+                    "instead of sinking ~1 cm in, so thin parts (notebook cover) "
+                    "no longer look pierced. Stock-physics checkpoints fail under "
+                    "this (their grip depends on the sink) - finetune with the "
+                    "flag, then play/eval with the same flag",
+        },
+        {
+            "name": "--stiff_contact_20",
+            "action": "store_true",
+            "default": False,
+            "help": "Like --stiff_contact but with 20 position iterations "
+                    "(PhysGraph main config level) instead of 16; contact_offset "
+                    "0.005 and the 5 m/s depenetration cap stay. Added because "
+                    "16 iterations still leaves ~1.2 cm residual thumb "
+                    "penetration in pinch grips (notebook). Checkpoints "
+                    "trained with this flag must be played/evaluated with it",
+        },
+        {
+            "name": "--disable_early_reset",
+            "action": "store_true",
+            "default": False,
+            "help": "Train with failure resets off (episodes always run the "
+                    "full trajectory). Use when a physics change makes every "
+                    "episode die at the same early step - the cliff starves "
+                    "exploration, and the dense tracking reward past the cliff "
+                    "is the only learning signal (stiff-contact notebook "
+                    "finetune, 2026-08-24: all episodes reset at step 42)",
         },
         {
             "name": "--horovod",
@@ -472,7 +530,7 @@ def get_args(benchmark=False, use_rlg_config=False):
             "name": "--hand",
             "type": str,
             "default": "shadow",
-            "help": "dexterous hand type: shadow | allegro | paxini (only in ARCTIC)",
+            "help": "dexterous hand type: shadow | allegro | paxini | xhand (only in ARCTIC)",
         },
         {
             "name": "--enable_camera",

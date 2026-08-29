@@ -61,6 +61,12 @@ def parse_args():
     p.add_argument("--traj", type=str, required=True, help="e.g. 99_01")
     p.add_argument("--urdf", type=str, default=None,
                    help="default: assets/arctic_assets/object_urdf/<object>.urdf")
+    p.add_argument("--gt_root", type=str, default=None,
+                   help="GT tree to read the source pair from and write the "
+                        "clone into (default: results/retarget_gt = allegro; "
+                        "pass results/retarget_gt_paxini etc. for other "
+                        "robots' banks - wrist_cano is copied verbatim, so "
+                        "source and output must be the same robot)")
     p.add_argument("--overwrite", action="store_true")
     return p.parse_args()
 
@@ -71,14 +77,17 @@ def main():
     if not urdf.is_file():
         raise SystemExit(f"URDF not found: {urdf}")
 
-    src_dir = GT_ROOT / args.src_object
+    gt_root = (
+        (REPO / "dexteroushandenvs" / args.gt_root) if args.gt_root else GT_ROOT
+    )
+    src_dir = gt_root / args.src_object
     source_gt = src_dir / f"{args.src_object}_{args.src_traj}_retarget_wristcontact_gt.npz"
     source_kp = src_dir / f"{args.src_object}_{args.src_traj}_human_kp.npz"
     for path in (source_gt, source_kp):
         if not path.is_file():
             raise SystemExit(f"Not found: {path}")
 
-    out_dir = GT_ROOT / args.object
+    out_dir = gt_root / args.object
     out_dir.mkdir(exist_ok=True)
     out_gt = out_dir / f"{args.object}_{args.traj}_retarget_wristcontact_gt.npz"
     out_kp = out_dir / f"{args.object}_{args.traj}_human_kp.npz"

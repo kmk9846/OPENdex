@@ -48,6 +48,8 @@ if __name__ == '__main__':
     cfg_train["seed"] = args.seed
     cfg["env"]["numEnvs"] = args.num_envs
     cfg["env"]["test"] = args.play
+    if args.disable_early_reset:
+        cfg["env"]["disableEarlyReset"] = True
     # Recording-quality knob (opt-in): OBJDEX_REST_OFFSET=<meters> moves the
     # hand shapes' contact equilibrium outside the collision surface so
     # fingertips stop at the visual surface instead of ~1 cm inside it.

@@ -196,7 +196,7 @@ class DexterousHandArctic(BaseTask):
         self.used_hand_type = self.cfg["env"]["used_hand_type"]
         # The Allegro, Shadow and PaXini assets all use the same fixed-base
         # xArm6 chain as their first six movable joints.
-        self.is_xarm_hand = self.used_hand_type in ("allegro", "shadow", "paxini")
+        self.is_xarm_hand = self.used_hand_type in ("allegro", "shadow", "paxini", "xhand")
         # PaXini DexH13 mirrors the Allegro layout (4 fingers x 4 DOF, 16 hand
         # DOFs, tips [ff, mf, rf, th]) so it shares every Allegro code path.
         self.is_allegro_like = self.used_hand_type in ("allegro", "paxini")
@@ -234,7 +234,8 @@ class DexterousHandArctic(BaseTask):
         # UR10+Shadow assets (40 instead of 35), hence ten extra channels.
         # xArm6+PaXini has 42 bodies per arm (8 arm + 34 hand) -> 84 + 6 = 90
         # contact channels after the 495-channel head (Shadow: 80 + 6 = 86).
-        full_state_size = {"shadow": 581, "paxini": 585}.get(self.used_hand_type, 571)
+        # xArm6+XHand: 38 bodies per arm -> 76 + 6 = 82 contact channels.
+        full_state_size = {"shadow": 581, "paxini": 585, "xhand": 577}.get(self.used_hand_type, 571)
         self.num_obs_dict = {
             "full_state": full_state_size,
         }
@@ -267,7 +268,10 @@ class DexterousHandArctic(BaseTask):
 
         else:
             self.num_agents = 1
-            self.cfg["env"]["numActions"] = 44 if self.is_allegro_like else 60
+            self.cfg["env"]["numActions"] = (
+                36 if self.used_hand_type == "xhand"
+                else 44 if self.is_allegro_like else 60
+            )
 
         self.cfg["device_type"] = device_type
         self.cfg["device_id"] = device_id
@@ -745,7 +749,7 @@ class DexterousHandArctic(BaseTask):
         # allegro/shadow retargets), so either robot's GT recovers the frame;
         # the shadow dir covers shadow-only trajectories.
         gt_dirs = [os.path.join(repo, "results/retarget_gt", object_name)]
-        if self.used_hand_type in ("shadow", "paxini"):
+        if self.used_hand_type in ("shadow", "paxini", "xhand"):
             gt_dirs.insert(
                 0, os.path.join(repo, f"results/retarget_gt_{self.used_hand_type}", object_name)
             )
@@ -1093,12 +1097,27 @@ class DexterousHandArctic(BaseTask):
         world = world.view(num_envs, 2, cap, 3)
 
         if self._contact_fingertip_idx is None:
+            # (F, K) candidate bodies per finger; a finger's flag is the max
+            # over its group (paxini reads distal shell + tactile pad, other
+            # hands keep their single tip body).
             self._contact_fingertip_idx = {
                 "left": torch.tensor(
-                    self.left_fingertip_indices, dtype=torch.long, device=self.device
+                    getattr(
+                        self,
+                        "left_fingertip_contact_indices",
+                        [[i] for i in self.left_fingertip_indices],
+                    ),
+                    dtype=torch.long,
+                    device=self.device,
                 ),
                 "right": torch.tensor(
-                    self.right_fingertip_indices, dtype=torch.long, device=self.device
+                    getattr(
+                        self,
+                        "right_fingertip_contact_indices",
+                        [[i] for i in self.right_fingertip_indices],
+                    ),
+                    dtype=torch.long,
+                    device=self.device,
                 ),
             }
 
@@ -1111,7 +1130,7 @@ class DexterousHandArctic(BaseTask):
         # [ff, mf, rf, th], shadow adds the little finger as [ff, lf, mf, rf, th].
         finger_order = (
             ["ff", "lf", "mf", "rf", "th"]
-            if self.used_hand_type == "shadow"
+            if self.used_hand_type in ("shadow", "xhand")
             else ["ff", "mf", "rf", "th"]  # allegro / paxini
         )
         probes = {
@@ -1175,7 +1194,7 @@ class DexterousHandArctic(BaseTask):
             # Penalty: fingertip in contact while far from the target region,
             # or any fingertip contact on frames with no predicted contact.
             tips = probes[side][:, : len(finger_order)]
-            flags = self.all_contact[:, self._contact_fingertip_idx[side]]
+            flags = self.all_contact[:, self._contact_fingertip_idx[side]].amax(dim=-1)
             tip_delta = torch.cdist(tips, hand_world)
             tip_delta = torch.where(
                 hand_mask.unsqueeze(1), tip_delta, torch.full_like(tip_delta, 1e6)
@@ -1367,7 +1386,36 @@ class DexterousHandArctic(BaseTask):
                 "ring_tip",
                 "thumb_tip",
             ]
+            # The *_tip links are bare frames with no collision shapes, so the
+            # net-contact-force flags on them are identically zero (the contact
+            # penalty silently never fired for paxini). Gather each finger's
+            # flag from the bodies that actually collide: distal shell + the
+            # distal-most tactile pad (thumb only has tactile 0..1).
+            self.hand_fingertip_contact_names = [
+                ["index_link_3", "index_tactile_link_2"],
+                ["middle_link_3", "middle_tactile_link_2"],
+                ["ring_link_3", "ring_tactile_link_2"],
+                ["thumb_link_3", "thumb_tactile_link_1"],
+            ]
             self.hand_fingertip_offset = 0.0  # *_tip links already sit on the pad
+            self.hand_base_offset = 0.0
+
+        elif self.used_hand_type == "xhand":
+            # xArm6 + XHand (make_xarm6_xhand_urdf.py). Tracked body hand_link =
+            # the palm = the prior/GT wrist frame, so predictions map 1:1.
+            # Five fingers -> the Shadow-style [ff, lf, mf, rf, th] probe order
+            # (lf = pinky).
+            dexterous_hand_asset_file = "urdf/xarm6_xhand/xarm6/xarm6_xhand_right.urdf"
+            dexterous_hand_another_asset_file = "urdf/xarm6_xhand/xarm6/xarm6_xhand_left.urdf"
+            self.hand_base_name = "hand_link"
+            self.hand_fingertip_names = [
+                "hand_index_rota_tip",
+                "hand_pinky_tip",
+                "hand_mid_tip",
+                "hand_ring_tip",
+                "hand_thumb_rota_tip",
+            ]
+            self.hand_fingertip_offset = 0.0
             self.hand_base_offset = 0.0
 
         elif self.used_hand_type == "schunk":
@@ -1386,7 +1434,7 @@ class DexterousHandArctic(BaseTask):
 
         else:
             raise Exception(
-        "Unrecognized hand type! Hand type should be one of: [shadow, allegro, paxini, schunk, ability]"
+        "Unrecognized hand type! Hand type should be one of: [shadow, allegro, paxini, xhand, schunk, ability]"
     )
         # load shadow hand_ asset
         asset_options = gymapi.AssetOptions()
@@ -1434,7 +1482,10 @@ class DexterousHandArctic(BaseTask):
             if body_names != another_body_names or dof_names != another_dof_names:
                 raise RuntimeError("Left/right xArm hand assets have different body or DOF layouts")
             body_dict = self.gym.get_asset_rigid_body_dict(dexterous_hand_asset)
-            expected_dofs = 22 if self.is_allegro_like else 30
+            expected_dofs = (
+                18 if self.used_hand_type == "xhand"
+                else 22 if self.is_allegro_like else 30
+            )
             if self.num_dexterous_hand_dofs != expected_dofs:
                 raise RuntimeError(
                     f"Expected xArm6+{self.used_hand_type} to have "
@@ -1514,7 +1565,7 @@ class DexterousHandArctic(BaseTask):
                     dexterous_hand_another_dof_props['velocity'][i] = 4
 
             else:
-                if self.is_allegro_like:
+                if self.is_allegro_like or self.used_hand_type == "xhand":
                     dexterous_hand_dof_props['velocity'][i] = min(
                         dexterous_hand_dof_props['velocity'][i], 3.14
                     )
@@ -1956,7 +2007,7 @@ class DexterousHandArctic(BaseTask):
         # checkpoints predate this, so count real assets for it as well.
         if (
             self.used_training_objects[0] == "own_microwave"
-            or self.used_hand_type == "paxini"
+            or self.used_hand_type in ("paxini", "xhand")
         ):
             # The object contributes far more than the "2" the constant formula
             # below assumes: its VHACD decomposition can be dozens of convex
@@ -2276,7 +2327,39 @@ class DexterousHandArctic(BaseTask):
             ]
             if any(index < 0 for index in self.right_fingertip_indices + self.left_fingertip_indices):
                 raise RuntimeError("Could not resolve xArm hand fingertip indices")
-            if self.used_hand_type == "shadow":
+            # Contact-flag bodies may differ from the tip position frames
+            # (paxini's tips carry no collision shapes); default: the tips.
+            contact_name_groups = getattr(
+                self,
+                "hand_fingertip_contact_names",
+                [[name] for name in self.hand_fingertip_names],
+            )
+            self.right_fingertip_contact_indices = [
+                [
+                    self.gym.find_actor_rigid_body_index(
+                        env_ptr, dexterous_hand_actor, name, gymapi.DOMAIN_ENV
+                    )
+                    for name in group
+                ]
+                for group in contact_name_groups
+            ]
+            self.left_fingertip_contact_indices = [
+                [
+                    self.gym.find_actor_rigid_body_index(
+                        env_ptr, dexterous_hand_another_actor, name, gymapi.DOMAIN_ENV
+                    )
+                    for name in group
+                ]
+                for group in contact_name_groups
+            ]
+            if any(
+                index < 0
+                for group in self.right_fingertip_contact_indices
+                + self.left_fingertip_contact_indices
+                for index in group
+            ):
+                raise RuntimeError("Could not resolve fingertip contact-flag indices")
+            if self.used_hand_type in ("shadow", "xhand"):
                 # The Shadow observation path historically consumes the right
                 # actor's environment-domain indices and offsets them by one
                 # complete actor body layout for the left hand.
@@ -2612,7 +2695,7 @@ class DexterousHandArctic(BaseTask):
         self.goal_rot = self.goal_states[:, 3:7]
         
         # right hand finger
-        if self.used_hand_type in ["shadow", "schunk", "ability"]:
+        if self.used_hand_type in ["shadow", "xhand", "schunk", "ability"]:
             self.dexterous_right_hand_pos = self.dexterous_right_hand_pos + quat_apply(self.dexterous_right_hand_rot, to_torch([0, 1, 0], device=self.device).repeat(self.num_envs, 1) * self.hand_base_offset).clone()
             a = quaternion_to_rotation_matrix(self.dexterous_right_hand_rot)
             c = a @ self.r2
@@ -2835,7 +2918,7 @@ class DexterousHandArctic(BaseTask):
             self.seq_idx_tensor, self.progress_buf, 0:1
         ].squeeze(0)
         
-        if self.used_hand_type in ["shadow", "schunk", "ability"]:
+        if self.used_hand_type in ["shadow", "xhand", "schunk", "ability"]:
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 0 : self.index_after_future_frame+1 + 13 * 1] = self.left_hand_ff_state
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 1 : self.index_after_future_frame+1 + 13 * 2] = self.left_hand_lf_state
             self.states_buf[:, self.index_after_future_frame+1 + 13 * 2 : self.index_after_future_frame+1 + 13 * 3] = self.left_hand_mf_state

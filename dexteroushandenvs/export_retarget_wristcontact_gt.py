@@ -138,6 +138,31 @@ ROBOTS = {
         "assets_root": REPO / "assets/retarget/paxini",
         "output_root": REPO / "dexteroushandenvs/results/retarget_gt_paxini",
     },
+    "xhand": {
+        # XHand: base = URDF root ``{side}_hand_link`` = palm = wrist/token
+        # frame (fk_vs_keypoints must be ~0 like the other hands). 12 revolute
+        # joints in document order. The retargeter's floating-base frame is the
+        # URDF hand_link rotated by a per-side constant 180-deg flip (probed
+        # 2026-08-28 via palm-fixed keypoints: right about (1,1,0)/sqrt2, left
+        # about (1,-1,0)/sqrt2; FK-vs-keypoints 0.2 mm after the fix), so
+        # ``base_fix`` right-multiplies the loaded base pose.
+        "base_fix": {
+            "right": np.array(
+                [[0.0, 1, 0, 0], [1, 0, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]]
+            ),
+            "left": np.array(
+                [[0.0, -1, 0, 0], [-1, 0, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]]
+            ),
+        },
+        "left_urdf": REPO / "assets/urdf/xhand/xhand_left_hand.urdf",
+        "right_urdf": REPO / "assets/urdf/xhand/xhand_right_hand.urdf",
+        "dof": 12,
+        "root_link": "{side}_hand_link",
+        "wrist_link": "{side}_hand_link",
+        "surface_root": "{side}_hand_link",
+        "assets_root": REPO / "assets/retarget/xhand",
+        "output_root": REPO / "dexteroushandenvs/results/retarget_gt_xhand",
+    },
 }
 
 
@@ -414,6 +439,9 @@ def export_trajectory(
         base_mats, joints, keypoints, object_pose, object_joint = load_hand(
             npz_path, side, indices, robot["dof"]
         )
+        base_fix = robot.get("base_fix", {}).get(side)
+        if base_fix is not None:
+            base_mats = base_mats @ base_fix
         link_poses = fks[side].link_poses(base_mats, joints)
         samples = hand_samples[side]
         world = np.empty((T, HAND_SURFACE_POINTS, 3))

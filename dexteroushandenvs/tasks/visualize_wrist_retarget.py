@@ -63,6 +63,7 @@ import time
 from pathlib import Path
 
 from isaacgym import gymapi  # import Isaac Gym before torch/numpy heavy deps
+from isaacgym import gymutil
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -96,6 +97,7 @@ BASE_TO_WRIST[2, 3] = -0.095
 IDENTITY_POSE = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 SHADOW_ROOT = ASSETS_ROOT / "urdf/shadow_hand"
 PAXINI_ROOT = ASSETS_ROOT / "urdf/xarm6_paxini/paxini"
+XHAND_ROOT = ASSETS_ROOT / "urdf/xhand"
 
 
 def strip_link_visuals(hand_root: Path, urdf_name: str, links: tuple) -> str:
@@ -165,6 +167,16 @@ ROBOT_VIS = {
         # Prediction/GT frame is the palm link (fixed below base_link).
         "base_to_wrist": lambda side: fixed_chain_transform(
             PAXINI_ROOT / f"dexh13_hand_{side}_description.urdf", f"{side}_palm_link"
+        ),
+    },
+    "xhand": {
+        "gt_dir": REPO / "results/retarget_gt_xhand",
+        "hand_root": XHAND_ROOT,
+        "urdfs": {"right": "xhand_right_hand.urdf", "left": "xhand_left_hand.urdf"},
+        "dofs": 12,
+        # Prediction/GT frame = hand_link = the URDF root: identity transform.
+        "base_to_wrist": lambda side: fixed_chain_transform(
+            XHAND_ROOT / f"xhand_{side}_hand.urdf", f"{side}_hand_link"
         ),
     },
 }
@@ -242,6 +254,39 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument(
         "--hide-object", action="store_true",
         help="hide the object mesh actor (e.g. a floating point cloud with no surface)",
+    )
+    parser.add_argument(
+        "--show-human", action="store_true",
+        help="overlay the raw ARCTIC human demonstration (MANO hand wireframes "
+             "from visualize_human.py) in the same world frame, frame-synced "
+             "to the replay (viewer frame t = raw frame 30 + t/2)",
+    )
+    parser.add_argument("--human-hands", choices=("both", "left", "right"), default="both")
+    parser.add_argument("--human-subdiv", type=int, default=1,
+                        help="MANO wireframe subdivision (visualize_human.py --subdiv)")
+    parser.add_argument("--human-axes", action="store_true",
+                        help="also draw the MANO wrist frames of the overlay")
+    parser.add_argument("--hide-human-mesh", action="store_true",
+                        help="with --show-human: skip the MANO wireframe, keep "
+                             "the human wrist axes / offset line")
+    parser.add_argument("--human-axis-width", type=float, default=0.005)
+    parser.add_argument("--human-axis-lines", type=int, default=24)
+    parser.add_argument(
+        "--object-texture", action="store_true",
+        help="texture the object with its ARCTIC material.jpg instead of the "
+             "flat no-contact colour (like visualize_human.py)",
+    )
+    parser.add_argument(
+        "--wrist-markers", action="store_true",
+        help="draw wrist positions as coloured dots instead of/in addition to "
+             "axes: human left/right = red/blue, predicted robot left/right = "
+             "light red/light blue (needs --show-human for the human dots)",
+    )
+    parser.add_argument("--marker-radius", type=float, default=0.012)
+    parser.add_argument(
+        "--offset-line", action="store_true",
+        help="with --show-human: draw a dark line from each human wrist to the "
+             "predicted robot wrist, making the embodiment displacement visible",
     )
     parser.add_argument(
         "--wrist_axes", action="store_true",
@@ -731,11 +776,34 @@ def main() -> None:
     pred_path = next((path for path in candidates if path.is_file()), None)
     if pred_path is None:
         raise FileNotFoundError(candidates[0])
-    gt_path = robot["gt_dir"] / options.object / f"{key}_retarget_wristcontact_gt.npz"
-    if not gt_path.is_file():
-        raise FileNotFoundError(gt_path)
+    # Same fallback as the env (dexterous_hand_arctic.py): captured seqs only
+    # exist under the robot-independent results/retarget_gt (their object
+    # track is robot-independent; wrist_cano/contact are zeros there anyway).
+    gt_candidates = [
+        robot["gt_dir"] / options.object / f"{key}_retarget_wristcontact_gt.npz",
+        OUT_ROOT.parent / "retarget_gt" / options.object / f"{key}_retarget_wristcontact_gt.npz",
+    ]
+    gt_path = next((path for path in gt_candidates if path.is_file()), None)
+    if gt_path is None:
+        raise FileNotFoundError(gt_candidates[0])
     pred = np.load(pred_path)
     gt = np.load(gt_path)
+    human_seq = None
+    if options.show_human:
+        import visualize_human as vh
+        from types import SimpleNamespace
+        human_seq = vh.load_sequence(SimpleNamespace(
+            object=options.object, traj_id=options.traj.lstrip("_"), functional=None,
+            raw_root=vh.DEFAULT_RAW, processed_root=vh.DEFAULT_PROCESSED,
+            mano_dir=None, hands=options.human_hands, cup=False, cup_urdf=None,
+            no_object=True, subdiv=options.human_subdiv,
+            begin_frame=vh.BEGIN_FRAME, max_frames=None,
+        ))
+        human_colors = {
+            side: np.tile(np.array(vh.SKIN_COLOR, dtype=np.float32),
+                          (hand["edges"].shape[0], 1)).reshape(-1)
+            for side, hand in human_seq["hands"].items()
+        }
     pred_wrist = pred["pred_wrist"]
     pred_contact = pred["pred_contact"]
     gt_wrist = gt["wrist_cano"]
@@ -808,11 +876,26 @@ def main() -> None:
             object_urdf.parent.parent,
             str(object_urdf.relative_to(object_urdf.parent.parent)),
             options.object,
-            NO_CONTACT_RGB,  # 비접촉 기본색 (heatmap_colors 끝색과 동일 -> 밴드가 매끄럽게 수렴)
+            None if options.object_texture else NO_CONTACT_RGB,  # 비접촉 기본색 (heatmap_colors 끝색과 동일)
         )
         if show_object
         else None
     )
+    if obj_actor is not None and options.object_texture:
+        # Same ARCTIC material.jpg path visualize_human.py uses.
+        texture_path = (
+            REPO.parent / "assets/arctic_assets/object_vtemplates"
+            / options.object / "material.jpg"
+        )
+        if texture_path.is_file():
+            handle = gym.create_texture_from_file(sim, str(texture_path))
+            for body in range(gym.get_actor_rigid_body_count(env, obj_actor)):
+                gym.set_rigid_body_texture(
+                    env, obj_actor, body, gymapi.MESH_VISUAL, handle
+                )
+            print(f"[viewer] object texture: {texture_path}")
+        else:
+            print(f"[viewer] no texture at {texture_path}; keeping URDF material")
     # --show map: 손 액터를 아예 만들지 않아 뷰어에 물체+컨택트 맵만 남는다.
     drawn_sides = {
         "both": ("left", "right"), "left": ("left",), "right": ("right",)
@@ -956,6 +1039,26 @@ def main() -> None:
         f"traj {options.traj} ({split}) [--show {options.show}]: "
         f"{', '.join(legend) or 'object only'}. Ctrl+C to stop."
     )
+    marker_geoms = {}
+    if options.wrist_markers:
+        marker_colors = {
+            ("human", "left"): (0.85, 0.08, 0.08),   # red
+            ("human", "right"): (0.08, 0.18, 0.9),   # blue
+            ("robot", "left"): (1.0, 0.58, 0.58),    # light red
+            ("robot", "right"): (0.55, 0.72, 1.0),   # light blue
+        }
+        marker_geoms = {
+            key: gymutil.WireframeSphereGeometry(
+                options.marker_radius, 16, 16, gymapi.Transform(), color=color
+            )
+            for key, color in marker_colors.items()
+        }
+
+    def draw_marker(kind, side, position):
+        pose = gymapi.Transform()
+        pose.p = gymapi.Vec3(float(position[0]), float(position[1]), float(position[2]))
+        gymutil.draw_lines(marker_geoms[(kind, side)], gym, viewer, env, pose)
+
     frame = options.start_frame
     shown = 0
     last_cam_pos = np.array(position, dtype=np.float64)
@@ -985,6 +1088,32 @@ def main() -> None:
                 set_actor_root(gym, env, obj_actor, world_from_obj)
                 set_actor_dofs(gym, env, obj_actor, np.array([door[frame]], np.float32))
             gym.clear_lines(viewer)
+            human_wrist_now = {}
+            if human_seq is not None:
+                # Raw ARCTIC world frame == this viewer's world frame; the GT
+                # spans raw frames 30 + t/2, and load_sequence already dropped
+                # the first 30, so the overlay index is simply t/2.
+                human_idx = min(human_seq["frames"] - 1, int(round(frame / 2)))
+                for side, hand in human_seq["hands"].items():
+                    human_wrist_now[side] = hand["joints"][human_idx][0]
+                    if options.wrist_markers:
+                        draw_marker("human", side, human_wrist_now[side])
+                    if not options.hide_human_mesh:
+                        verts = vh.densify(hand["verts"][human_idx], hand["parents"])
+                        segments = np.concatenate(
+                            (verts[hand["edges"][:, 0]], verts[hand["edges"][:, 1]]), axis=1
+                        ).astype(np.float32).reshape(-1)
+                        gym.add_lines(
+                            viewer, env, hand["edges"].shape[0], segments, human_colors[side]
+                        )
+                    if options.human_axes:
+                        human_world = np.eye(4)
+                        human_world[:3, :3] = hand["wrist_rot"][human_idx]
+                        human_world[:3, 3] = hand["joints"][human_idx][0]
+                        add_axes(
+                            gym, viewer, env, human_world, axis_size,
+                            options.human_axis_width, options.human_axis_lines,
+                        )
             if show_robot:
                 for side in drawn_sides:
                     pred_world = world_from_obj @ wrist9_matrix(pred_wrist[frame, HAND_SLICES[side]])
@@ -993,6 +1122,21 @@ def main() -> None:
                             gym, env, hands[side], pred_world @ np.linalg.inv(base_to_wrist[side])
                         )
                         set_actor_dofs(gym, env, hands[side], zero_fingers)
+                    if options.wrist_markers:
+                        draw_marker("robot", side, pred_world[:3, 3])
+                    if options.offset_line and side in human_wrist_now:
+                        # Bundle of parallel lines so the 1px Isaac line reads
+                        # as a thick strut from the human wrist to the robot wrist.
+                        a, b = human_wrist_now[side], pred_world[:3, 3]
+                        seg = np.stack([a, b]).astype(np.float32)
+                        offsets = np.linspace(-0.002, 0.002, 5)
+                        bundle = np.concatenate(
+                            [seg + np.array([o, 0, 0], np.float32) for o in offsets]
+                            + [seg + np.array([0, o, 0], np.float32) for o in offsets]
+                        ).reshape(-1, 6)
+                        colors = np.tile(np.array([0.15, 0.1, 0.35], np.float32),
+                                         (len(bundle), 1)).reshape(-1)
+                        gym.add_lines(viewer, env, len(bundle), bundle.reshape(-1), colors)
                     if not options.hide_gt and options.triads in ("gt", "both"):
                         gt_world = world_from_obj @ wrist9_matrix(gt_wrist[frame, HAND_SLICES[side]])
                         add_axes(gym, viewer, env, gt_world, axis_size, axis_width, axis_ring)

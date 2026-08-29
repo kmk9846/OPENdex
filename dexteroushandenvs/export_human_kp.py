@@ -54,6 +54,10 @@ ROBOTS = {
         "gt_root": REPO / "dexteroushandenvs/results/retarget_gt_paxini",
         "assets_root": REPO / "assets/retarget/paxini",
     },
+    "xhand": {
+        "gt_root": REPO / "dexteroushandenvs/results/retarget_gt_xhand",
+        "assets_root": REPO / "assets/retarget/xhand",
+    },
 }
 
 
