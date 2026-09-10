@@ -2038,6 +2038,17 @@ class DexterousHandArctic(BaseTask):
                 print(f"[aggregate] {max_agg_shapes} shapes exceeds the GPU-safe "
                       f"aggregate size; disabling aggregates for this scene")
                 self.aggregate_mode = 0
+            if self.aggregate_mode >= 1 and self.used_hand_type == "xhand":
+                # notebook+xhand lands exactly ON the 128-shape boundary and
+                # keeps aggregates enabled; at 2048 envs the chunky convex-hull
+                # fingers then corrupt the GPU narrowphase (cudaMainGjkEpa /
+                # prepareLostFoundPairs kernel-launch failures from the first
+                # steps, 2026-08-30). microwave+xhand already runs
+                # aggregate-free (>128) and is stable for hours, so xhand
+                # simply never uses aggregates.
+                print("[aggregate] xhand: disabling aggregates (GPU narrowphase "
+                      "corruption at 2048 envs with aggregates on)")
+                self.aggregate_mode = 0
         else:
             # ARCTIC objects: keep the original constants so scene construction
             # (and hence physics behaviour) matches previously trained
@@ -2484,6 +2495,13 @@ class DexterousHandArctic(BaseTask):
             self.right_hand_fingertip_pos_list,
             self.test_wrist_tracking,
         )
+        # Physics blow-ups under stiff contact make the unbounded energy
+        # penalty (torque x joint velocity) inject one-step rewards on the
+        # order of -1e6, which permanently destroys the PPO value function
+        # (seen on xhand microwave 2026-08-29: mean_episode_return -2.7e6).
+        # Normal steps stay within roughly [-2, 2], so this clamp only
+        # engages during explosions and is inert for all other hands/runs.
+        self.rew_buf[:] = torch.clamp(self.rew_buf, -10.0, 10.0)
 
         if self.disable_early_reset:
             # Keep only the end-of-trajectory reset; failure resets (object
@@ -3090,6 +3108,14 @@ class DexterousHandArctic(BaseTask):
 
         if len(env_ids) > 0:
             self.reset(env_ids, goal_env_ids)
+            # NOTE (2026-08-30): do NOT zero self.actions for freshly reset
+            # envs here. It was tried against the stale-reset-action artifact,
+            # but rl_games stores the action IT computed in the rollout buffer
+            # while the env would execute zero instead -- every reset step
+            # becomes an off-policy sample, and once episodes are short that
+            # corruption fraction (1/ep_len) collapses training entirely
+            # (notebook xhand: reward 73 -> 8, coverage -> 0 within ~300
+            # iters). The stale action stays, as it always has.
 
         self.r_pos_global = self.trans_r[self.seq_idx_tensor, self.progress_buf].clone().squeeze(0)
         self.r_rot_global = (

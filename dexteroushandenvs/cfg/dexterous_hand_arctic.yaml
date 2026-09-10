@@ -97,7 +97,7 @@ env:
   #                             #       (default per object: espressomachine 0.2, else 1.0)
 
   # === reward: predicted-contact term (active with --wrist_pred_path) =====
-  contact_cov_scale: 0.5        # coverage reward weight (per hand, max 0.5)
+  contact_cov_scale: 0.25       # coverage reward weight (XHAND EXPERIMENT 2026-08-31: halved from 0.5 to ease the coverage-vs-tracking tug-of-war; RESTORE to 0.5 before other-hand runs)
   contact_pen_scale: 0.1        # wrong-contact penalty weight (per fingertip)
   contact_cov_sigma: 0.03       # [m] coverage exp(-d/sigma) falloff
   contact_pen_distance: 0.10    # [m] contact farther than this from the target

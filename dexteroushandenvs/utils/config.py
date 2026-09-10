@@ -221,7 +221,19 @@ def parse_sim_params(args, cfg, cfg_train):
     # (ep 2000-3000, 2026-08-23/24), exactly when the policy starts making
     # sustained contact. Give paxini 32M (~+600MB VRAM); buffer capacity does
     # not change physics, so checkpoints stay compatible.
-    if args.physics_engine == gymapi.SIM_PHYSX and getattr(args, "hand", None) == "paxini":
+    # XHand matches paxini's 35 shapes/arm and its convex-hull fingers are
+    # chunkier still; 8M overflowed the same way (microwave xhand died with
+    # GPU illegal-memory-access at sustained contact, coverage ~0.6,
+    # 2026-08-30), so both hands get 32M.
+    # Contact pairs scale with env count: the 32M headroom is only needed for
+    # the 2048-env training bursts. Small-env play/replay keeps the 8M default
+    # so a viewer/play process still fits NEXT TO a running training (the old
+    # workflow; 32M everywhere broke it, 2026-08-31).
+    if (
+        args.physics_engine == gymapi.SIM_PHYSX
+        and getattr(args, "hand", None) in ("paxini", "xhand")
+        and getattr(args, "num_envs", 0) >= 512
+    ):
         sim_params.physx.max_gpu_contact_pairs = 32 * 1024 * 1024
     elif args.physics_engine == gymapi.SIM_PHYSX and (
         getattr(args, "object", None) == "own_microwave"

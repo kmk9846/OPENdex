@@ -102,6 +102,15 @@ def build(side: str) -> Path:
             mesh.set("filename", "../xhand/" + mesh.get("filename"))
         if node.tag == "link":
             floor_inertial(node)
+            if node.get("name").endswith("_tip"):
+                # The 3-5 mm sliver tip hulls (64 near-coplanar vertices on a
+                # 5x3x3 mm body) degenerate PhysX GPU GJK/EPA against thin
+                # objects: notebook+xhand at any env count eventually corrupts
+                # the narrowphase (kernel-launch failure cascade, 2026-08-30).
+                # The tips are pose probes; the distal-link hull already covers
+                # the fingertip, so their collision geometry is dropped.
+                for coll in node.findall("collision"):
+                    node.remove(coll)
         if node.tag == "joint" and node.get("type") == "revolute":
             limit = node.find("limit")
             for key, default in (("effort", JOINT_EFFORT), ("velocity", JOINT_VELOCITY)):

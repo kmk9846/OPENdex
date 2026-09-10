@@ -284,6 +284,33 @@ def parse_options() -> argparse.Namespace:
     )
     parser.add_argument("--marker-radius", type=float, default=0.012)
     parser.add_argument(
+        "--wrist-curves", action="store_true",
+        help="draw the four wrist-vs-articulation pattern curves of "
+             "plot_wrist_3d_combined.py (human mean left/right, predicted robot "
+             "left/right) in the scene, in the object frame of the current "
+             "frame, so they share the camera/scale with the object and markers",
+    )
+    parser.add_argument(
+        "--curve-kinds", choices=("both", "human", "robot"), default="both",
+        help="with --wrist-curves: which curves to draw -- the human mean "
+             "pattern (dark red/blue), the robot prediction (light red/blue), "
+             "or both",
+    )
+    parser.add_argument(
+        "--curve-width", type=float, default=0.004,
+        help="with --wrist-curves: curve tube radius in metres (line bundle)",
+    )
+    parser.add_argument(
+        "--record", type=Path, default=None,
+        help="write every drawn frame as PNG into this directory "
+             "(frame_<n>.png, from --start-frame for --frames frames) and exit; "
+             "stitch with ffmpeg afterwards",
+    )
+    parser.add_argument(
+        "--screenshot", type=Path, default=None,
+        help="write the viewer image of frame --start-frame to this PNG and exit",
+    )
+    parser.add_argument(
         "--offset-line", action="store_true",
         help="with --show-human: draw a dark line from each human wrist to the "
              "predicted robot wrist, making the embodiment displacement visible",
@@ -755,6 +782,61 @@ def build_dense_heatmap(
     return frames, links, spacing
 
 
+# Same colours as plot_wrist_3d_combined.py.
+CURVE_COLORS = {
+    ("human", "left"): (0.698, 0.133, 0.133),   # #b22222
+    ("human", "right"): (0.122, 0.306, 0.475),  # #1f4e79
+    ("robot", "left"): (0.910, 0.663, 0.663),   # #e8a9a9
+    ("robot", "right"): (0.561, 0.678, 0.784),  # #8fadc8
+}
+
+
+def load_wrist_curves(object_name: str, pred_path: Path, gt_path: Path) -> dict:
+    """(kind, side) -> (B, 3) mean curve in the canonical object frame, metres."""
+    from wrist_pattern_curves import load_human_curves, load_robot_curves
+    human = load_human_curves(object_name)
+    robot = load_robot_curves(pred_path, gt_path)
+    curves = {}
+    for side in ("left", "right"):
+        curves[("human", side)] = human[side][1]
+        curves[("robot", side)] = robot[side][1]
+    return curves
+
+
+def resample_polyline(points: np.ndarray, spacing: float) -> np.ndarray:
+    """Points every `spacing` metres along a polyline (linear interpolation)."""
+    seg = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    if cum[-1] <= 0.0:
+        return points[:1]
+    samples = np.arange(0.0, cum[-1], spacing)
+    samples = np.append(samples, cum[-1])
+    return np.stack(
+        [np.interp(samples, cum, points[:, k]) for k in range(3)], axis=1
+    )
+
+
+def draw_wrist_curves(gym, viewer, env, curves: dict, world_from_obj: np.ndarray,
+                      width: float, right: np.ndarray, up: np.ndarray,
+                      chords: int = 15) -> None:
+    """Solid ribbon per curve (object frame -> world): camera-facing discs packed
+    along the polyline, like the stipple dots, so the stroke reads as a smooth
+    thick line at any zoom. Start = larger dot, end = even larger dot."""
+    for key, curve in curves.items():
+        valid = ~np.isnan(curve[:, 0])
+        if valid.sum() < 2:
+            continue
+        pts = curve[valid] @ world_from_obj[:3, :3].T + world_from_obj[:3, 3]
+        dense = resample_polyline(pts, 0.3 * width).astype(np.float32)
+        color = np.tile(np.array(CURVE_COLORS[key], np.float32), (len(dense), 1))
+        add_disc_points(gym, viewer, env, dense, color, width, right, up, chords)
+        ends = np.stack([pts[0], pts[-1]]).astype(np.float32)
+        add_disc_points(
+            gym, viewer, env, ends, color[:2],
+            np.array([1.8 * width, 2.4 * width], np.float32), right, up, 3 * chords,
+        )
+
+
 def main() -> None:
     options = parse_options()
     robot = dict(ROBOT_VIS[options.robot])
@@ -975,7 +1057,14 @@ def main() -> None:
             )
             print(f"lighting: ambient raised to {level:.2f}")
     gym.prepare_sim(sim)
-    viewer = gym.create_viewer(sim, gymapi.CameraProperties())
+    camera_props = gymapi.CameraProperties()
+    # VIS_VIEWER_SIZE="w,h" -> bigger viewer window for --screenshot captures.
+    viewer_size = os.environ.get("VIS_VIEWER_SIZE")
+    if viewer_size:
+        camera_props.width, camera_props.height = (
+            int(v) for v in viewer_size.split(",")
+        )
+    viewer = gym.create_viewer(sim, camera_props)
     if viewer is None:
         raise RuntimeError("Could not create Isaac Gym viewer")
     gym.viewer_camera_look_at(
@@ -1054,6 +1143,17 @@ def main() -> None:
             for key, color in marker_colors.items()
         }
 
+    wrist_curves = {}
+    if options.wrist_curves:
+        wrist_curves = {
+            key: curve
+            for key, curve in load_wrist_curves(options.object, pred_path, gt_path).items()
+            if options.curve_kinds in ("both", key[0])
+        }
+        print("[viewer] wrist curves: "
+              + ", ".join(f"{k[0]}/{k[1]} {int((~np.isnan(v[:, 0])).sum())} bins"
+                          for k, v in wrist_curves.items()))
+
     def draw_marker(kind, side, position):
         pose = gymapi.Transform()
         pose.p = gymapi.Vec3(float(position[0]), float(position[1]), float(position[2]))
@@ -1061,6 +1161,7 @@ def main() -> None:
 
     frame = options.start_frame
     shown = 0
+    warmup = 0
     last_cam_pos = np.array(position, dtype=np.float64)
     last_cam_quat = np.zeros(4, dtype=np.float64)
     last_cam_print = 0.0
@@ -1088,6 +1189,12 @@ def main() -> None:
                 set_actor_root(gym, env, obj_actor, world_from_obj)
                 set_actor_dofs(gym, env, obj_actor, np.array([door[frame]], np.float32))
             gym.clear_lines(viewer)
+            if wrist_curves:
+                cam_axes = Rotation.from_quat(cam_quat).as_matrix()
+                draw_wrist_curves(
+                    gym, viewer, env, wrist_curves, world_from_obj,
+                    options.curve_width, cam_axes[:, 0], cam_axes[:, 1],
+                )
             human_wrist_now = {}
             if human_seq is not None:
                 # Raw ARCTIC world frame == this viewer's world frame; the GT
@@ -1169,6 +1276,27 @@ def main() -> None:
             gym.step_graphics(sim)
             gym.draw_viewer(viewer, sim, True)
             gym.poll_viewer_events(viewer)
+            if options.screenshot is not None or options.record is not None:
+                # 첫 프레임은 창이 뜨기 전이라 검게 나올 수 있어 몇 프레임 지난 뒤
+                # 같은 --start-frame 을 다시 그려 저장한다.
+                if warmup < 3:
+                    warmup += 1
+                    continue
+                if options.screenshot is not None:
+                    options.screenshot.parent.mkdir(parents=True, exist_ok=True)
+                    gym.write_viewer_image_to_file(viewer, str(options.screenshot))
+                    print(f"[viewer] screenshot: {options.screenshot} (frame {frame})")
+                    break
+                options.record.mkdir(parents=True, exist_ok=True)
+                gym.write_viewer_image_to_file(
+                    viewer, str(options.record / f"frame_{frame:04d}.png")
+                )
+                if shown + 1 >= (options.frames or T):
+                    print(f"[viewer] recorded {shown + 1} frames -> {options.record}")
+                    break
+                frame += 1
+                shown += 1
+                continue
             remaining = CONTROL_DT / speed - (time.monotonic() - started)
             if remaining > 0:
                 time.sleep(remaining)
